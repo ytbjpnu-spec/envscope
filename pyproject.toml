@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "envscope"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency cross-language environment variable contract, code-to-config drift auditor, and typed stub generator."
 readme = "README.md"
 license = {text = "MIT"}
@@ -25,7 +25,7 @@ keywords = [
     "devtools",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",

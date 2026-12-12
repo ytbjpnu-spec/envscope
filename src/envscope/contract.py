@@ -1,11 +1,11 @@
-"""Declarative envscope.toml contract loader and value validator."""
+"""Declarative envscope.toml contract loader (with profiles) and value validator."""
 
 from __future__ import annotations
 
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from envscope.models import ContractRule, EnvEntry, Finding
@@ -61,38 +61,60 @@ def _parse_toml_fallback(text: str) -> Dict[str, Any]:
     return root
 
 
-def load_contract(path: Path) -> Tuple[Dict[str, ContractRule], Dict[str, Any]]:
-    """Load envscope.toml and return (rules_by_name, settings)."""
+def _build_rule(var_name: str, spec: Dict[str, Any], path: Path) -> ContractRule:
+    var_type = str(spec.get("type", "str")).lower()
+    if var_type not in VALID_TYPES:
+        raise ValueError(
+            f"Invalid type '{var_type}' for variable '{var_name}' in {path}. "
+            f"Expected one of: {', '.join(sorted(VALID_TYPES))}."
+        )
+    choices_raw = spec.get("choices", [])
+    choices = tuple(str(c) for c in choices_raw) if isinstance(choices_raw, list) else ()
+    return ContractRule(
+        name=var_name,
+        var_type=var_type,
+        required=bool(spec.get("required", True)),
+        secret=bool(spec.get("secret", False)),
+        default=None if spec.get("default") is None else str(spec.get("default")),
+        description=str(spec.get("description", "")),
+        choices=choices,
+        pattern=None if spec.get("pattern") is None else str(spec.get("pattern")),
+        min_value=float(spec["min"]) if "min" in spec else None,
+        max_value=float(spec["max"]) if "max" in spec else None,
+    )
+
+
+def load_contract(
+    path: Path, profile: Optional[str] = None
+) -> Tuple[Dict[str, ContractRule], Dict[str, Any]]:
+    """Load envscope.toml and return (rules_by_name, settings), applying optional profile overrides."""
     text = path.read_text(encoding="utf-8")
     data = tomllib.loads(text) if tomllib is not None else _parse_toml_fallback(text)
 
     settings = data.get("settings", {}) if isinstance(data.get("settings"), dict) else {}
     raw_vars = data.get("vars", {}) if isinstance(data.get("vars"), dict) else {}
 
-    rules: Dict[str, ContractRule] = {}
-    for var_name, spec in raw_vars.items():
-        if not isinstance(spec, dict):
-            continue
-        var_type = str(spec.get("type", "str")).lower()
-        if var_type not in VALID_TYPES:
-            raise ValueError(
-                f"Invalid type '{var_type}' for variable '{var_name}' in {path}. "
-                f"Expected one of: {', '.join(sorted(VALID_TYPES))}."
-            )
-        choices_raw = spec.get("choices", [])
-        choices = tuple(str(c) for c in choices_raw) if isinstance(choices_raw, list) else ()
-        rules[var_name] = ContractRule(
-            name=var_name,
-            var_type=var_type,
-            required=bool(spec.get("required", True)),
-            secret=bool(spec.get("secret", False)),
-            default=None if spec.get("default") is None else str(spec.get("default")),
-            description=str(spec.get("description", "")),
-            choices=choices,
-            pattern=None if spec.get("pattern") is None else str(spec.get("pattern")),
-            min_value=float(spec["min"]) if "min" in spec else None,
-            max_value=float(spec["max"]) if "max" in spec else None,
-        )
+    merged_specs: Dict[str, Dict[str, Any]] = {
+        k: dict(v) for k, v in raw_vars.items() if isinstance(v, dict)
+    }
+
+    if profile:
+        profiles = data.get("profiles", {})
+        if not isinstance(profiles, dict) or profile not in profiles:
+            raise ValueError(f"Profile '{profile}' not found in {path}.")
+        profile_table = profiles[profile]
+        if isinstance(profile_table, dict):
+            for var_name, override in profile_table.items():
+                if not isinstance(override, dict):
+                    continue
+                base = dict(merged_specs.get(var_name, {}))
+                base.update(override)
+                merged_specs[var_name] = base
+
+    rules: Dict[str, ContractRule] = {
+        var_name: _build_rule(var_name, spec, path)
+        for var_name, spec in merged_specs.items()
+    }
     return rules, settings
 
 
@@ -140,7 +162,6 @@ def validate_entries_against_contract(
         if val == "":
             continue
 
-        # Type checks (never echo secret values in error messages)
         display_val = "[redacted]" if rule.secret else repr(val)
 
         if rule.var_type == "int":

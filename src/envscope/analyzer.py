@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-from envscope.code_scanner import scan_repository
+from envscope.code_scanner import extract_inline_ignores, scan_repository
 from envscope.contract import load_contract, validate_entries_against_contract
 from envscope.dotenv_parser import parse_dotenv_file
 from envscope.models import AuditReport, ContractRule, EnvEntry, Finding
@@ -23,11 +23,25 @@ def _find_first_existing(root: Path, candidates: tuple[str, ...]) -> Optional[Pa
     return None
 
 
+def _is_suppressed(
+    finding: Finding, ignores_by_file: Dict[str, Dict[int, Set[str]]]
+) -> bool:
+    file_ignores = ignores_by_file.get(finding.file_path)
+    if not file_ignores:
+        return False
+    line_rules = file_ignores.get(finding.line)
+    if line_rules is None:
+        return False
+    # Empty set means wildcard ignore (`# envscope: ignore`)
+    return len(line_rules) == 0 or finding.rule_id.upper() in line_rules
+
+
 def run_audit(
     root: Path,
     template_path: Optional[Path] = None,
     env_path: Optional[Path] = None,
     contract_path: Optional[Path] = None,
+    profile: Optional[str] = None,
     ignore_dirs: Optional[Set[str]] = None,
     ignore_vars: Optional[Set[str]] = None,
     include_builtins: bool = False,
@@ -36,7 +50,7 @@ def run_audit(
     root = root.resolve()
     report = AuditReport(root=str(root))
 
-    # 1. Load optional envscope.toml contract
+    # 1. Load optional envscope.toml contract (with optional profile)
     effective_contract = contract_path or (
         root / DEFAULT_CONTRACT_NAME if (root / DEFAULT_CONTRACT_NAME).is_file() else None
     )
@@ -45,16 +59,20 @@ def run_audit(
     extra_ignore_dirs: Set[str] = set(ignore_dirs or ())
 
     if effective_contract and effective_contract.is_file():
-        rules, settings = load_contract(effective_contract)
+        rules, settings = load_contract(effective_contract, profile=profile)
         cfg_ignore_vars = settings.get("ignore_vars", [])
         if isinstance(cfg_ignore_vars, list):
             ignored_vars_set.update(str(v) for v in cfg_ignore_vars)
         cfg_ignore_dirs = settings.get("ignore_dirs", [])
         if isinstance(cfg_ignore_dirs, list):
             extra_ignore_dirs.update(str(d) for d in cfg_ignore_dirs)
+    elif profile:
+        raise ValueError(
+            f"Profile '{profile}' was requested, but no envscope.toml contract was found."
+        )
 
     # 2. Scan repository source & infra files
-    code_refs, scanned_files = scan_repository(
+    code_refs, scanned_files, ignores_by_file = scan_repository(
         root,
         ignore_dirs=extra_ignore_dirs,
         include_builtins=include_builtins,
@@ -63,15 +81,26 @@ def run_audit(
     report.code_references = code_refs
     report.scanned_files = scanned_files
 
+    raw_findings: List[Finding] = []
+
     # 3. Parse template file (.env.example / .env.template / .env.sample)
     effective_template = template_path or _find_first_existing(root, DEFAULT_TEMPLATE_CANDIDATES)
     template_entries: List[EnvEntry] = []
     if effective_template and effective_template.is_file():
+        tmpl_rel = (
+            str(effective_template.relative_to(root))
+            if effective_template.is_relative_to(root)
+            else str(effective_template)
+        )
+        tmpl_text = effective_template.read_text(encoding="utf-8", errors="replace")
+        tmpl_ignores = extract_inline_ignores(tmpl_text)
+        if tmpl_ignores:
+            ignores_by_file[tmpl_rel] = tmpl_ignores
+
         template_entries, parse_findings = parse_dotenv_file(effective_template, rel_root=root)
         report.declared_entries = template_entries
-        report.findings.extend(parse_findings)
-        # Security audit on tracked template
-        report.findings.extend(audit_template_secrets(template_entries, rules))
+        raw_findings.extend(parse_findings)
+        raw_findings.extend(audit_template_secrets(template_entries, rules))
 
     # 4. Cross-source drift checks (Code <-> Template / Contract)
     declared_names: Set[str] = {e.name for e in template_entries} | set(rules.keys())
@@ -80,13 +109,12 @@ def run_audit(
         code_var_map.setdefault(ref.name, []).append(ref)
 
     if effective_template or rules:
-        # Undeclared variables: used in code but missing from template/contract
         for var_name, refs in sorted(code_var_map.items()):
             if var_name not in declared_names:
                 first_ref = refs[0]
                 all_have_defaults = all(r.has_default for r in refs)
                 severity = "warning" if all_have_defaults else "error"
-                report.findings.append(
+                raw_findings.append(
                     Finding(
                         rule_id="DRF001",
                         severity=severity,
@@ -102,12 +130,11 @@ def run_audit(
                     )
                 )
 
-        # Dead/unused variables: declared in template but never referenced in code
         for entry in template_entries:
             if entry.name in ignored_vars_set:
                 continue
             if entry.name not in code_var_map:
-                report.findings.append(
+                raw_findings.append(
                     Finding(
                         rule_id="DRF002",
                         severity="warning",
@@ -122,34 +149,45 @@ def run_audit(
                     )
                 )
 
-    # 5. Validate live .env file if explicitly provided (or present alongside contract)
+    # 5. Validate live .env file if provided
     effective_env = env_path
     if effective_env and effective_env.is_file():
-        env_entries, env_parse_findings = parse_dotenv_file(effective_env, rel_root=root)
-        report.findings.extend(env_parse_findings)
+        env_rel = (
+            str(effective_env.relative_to(root))
+            if effective_env.is_relative_to(root)
+            else str(effective_env)
+        )
+        env_text = effective_env.read_text(encoding="utf-8", errors="replace")
+        env_ignores = extract_inline_ignores(env_text)
+        if env_ignores:
+            ignores_by_file[env_rel] = env_ignores
 
-        env_label = str(effective_env.relative_to(root)) if effective_env.is_relative_to(root) else str(effective_env)
+        env_entries, env_parse_findings = parse_dotenv_file(effective_env, rel_root=root)
+        raw_findings.extend(env_parse_findings)
+
         if rules:
-            report.findings.extend(
-                validate_entries_against_contract(env_entries, rules, env_label)
+            raw_findings.extend(
+                validate_entries_against_contract(env_entries, rules, env_rel)
             )
         elif template_entries:
             env_names = {e.name for e in env_entries}
             for tmpl_entry in template_entries:
                 if tmpl_entry.name not in env_names:
-                    report.findings.append(
+                    raw_findings.append(
                         Finding(
                             rule_id="DRF003",
                             severity="error",
                             message=(
                                 f"Variable '{tmpl_entry.name}' declared in {tmpl_entry.file_path} "
-                                f"is missing from {env_label}."
+                                f"is missing from {env_rel}."
                             ),
-                            file_path=env_label,
+                            file_path=env_rel,
                             line=1,
                             variable=tmpl_entry.name,
-                            hint=f"Add '{tmpl_entry.name}' to {env_label}.",
+                            hint=f"Add '{tmpl_entry.name}' to {env_rel}.",
                         )
                     )
 
+    # 6. Apply inline suppressions (`# envscope: ignore ...`)
+    report.findings = [f for f in raw_findings if not _is_suppressed(f, ignores_by_file)]
     return report
