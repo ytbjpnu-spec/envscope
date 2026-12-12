@@ -21,6 +21,6 @@
 
 ## Next Priorities
 1. Test `envscope` against real-world popular open-source repositories to measure and eliminate false positives/negatives.
-2. Add multiline `.env` values, Helm `values.yaml`, and `envscope.toml` schema validation improvements.
+2. Add Helm `values.yaml`, monorepo nested `.env.example`, and `envscope.toml` schema validation improvements (multiline `.env` values completed).
 3. Publish `envscope` GitHub Action to GitHub Marketplace and monitor PyPI downloads.
 4. Identify genuine upstream open-source bug/test/doc contribution opportunities (staged for maintainer review before any external PR).

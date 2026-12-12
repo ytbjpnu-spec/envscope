@@ -1,4 +1,4 @@
-"""Strict, zero-dependency .env file parser with line tracking and hygiene checks."""
+"""Strict, zero-dependency .env file parser with line tracking, multiline values, and hygiene checks."""
 
 from __future__ import annotations
 
@@ -19,18 +19,38 @@ def _strip_inline_comment(raw_value: str) -> str:
     return raw_value.rstrip()
 
 
+def _find_closing_quote(text: str, quote_char: str, start: int) -> int:
+    """Find the first unescaped closing quote_char starting at `start`."""
+    idx = start
+    while idx < len(text):
+        ch = text[idx]
+        if ch == "\\" and quote_char == '"' and idx + 1 < len(text):
+            idx += 2
+            continue
+        if ch == quote_char:
+            return idx
+        idx += 1
+    return -1
+
+
 def parse_dotenv_text(
     text: str, file_path: str
 ) -> Tuple[List[EnvEntry], List[Finding]]:
-    """Parse .env content into EnvEntry items and syntax/hygiene findings."""
+    """Parse .env content (including multiline quoted values) into EnvEntry items and findings."""
     entries: List[EnvEntry] = []
     findings: List[Finding] = []
     seen_keys: dict[str, int] = {}
 
     lines = text.splitlines()
-    for line_no, raw_line in enumerate(lines, start=1):
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        line_no = idx + 1
+        raw_line = lines[idx]
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
+            idx += 1
             continue
 
         has_export = False
@@ -44,12 +64,13 @@ def parse_dotenv_text(
                 Finding(
                     rule_id="ENV001",
                     severity="error",
-                    message=f"Malformed .env line without '=' assignment.",
+                    message="Malformed .env line without '=' assignment.",
                     file_path=file_path,
                     line=line_no,
                     hint="Use KEY=value format or prefix comments with '#'.",
                 )
             )
+            idx += 1
             continue
 
         key_raw, val_raw = work.split("=", 1)
@@ -80,6 +101,7 @@ def parse_dotenv_text(
                     hint="Use uppercase letters, digits, and underscores starting with a letter or '_'.",
                 )
             )
+            idx += 1
             continue
 
         if key in seen_keys:
@@ -99,25 +121,51 @@ def parse_dotenv_text(
 
         val_work = val_raw.lstrip()
         is_quoted = False
-        if len(val_work) >= 2 and val_work[0] in ("'", '"'):
+        if len(val_work) >= 1 and val_work[0] in ("'", '"'):
             quote_char = val_work[0]
-            end_idx = val_work.find(quote_char, 1)
+            end_idx = _find_closing_quote(val_work, quote_char, 1)
             if end_idx != -1:
                 value = val_work[1:end_idx]
+                if quote_char == '"':
+                    value = value.replace('\\"', '"')
                 is_quoted = True
+                idx += 1
             else:
-                findings.append(
-                    Finding(
-                        rule_id="ENV005",
-                        severity="error",
-                        message=f"Unterminated quote for key '{key}'.",
-                        file_path=file_path,
-                        line=line_no,
-                        variable=key,
-                        hint=f"Close the {quote_char} quote on line {line_no}.",
+                # Attempt to read multiline quoted value across subsequent lines
+                buf = [val_work[1:]]
+                scan_idx = idx + 1
+                closed = False
+                while scan_idx < total:
+                    next_line = lines[scan_idx]
+                    close_pos = _find_closing_quote(next_line, quote_char, 0)
+                    if close_pos != -1:
+                        buf.append(next_line[:close_pos])
+                        closed = True
+                        scan_idx += 1
+                        break
+                    buf.append(next_line)
+                    scan_idx += 1
+
+                if closed:
+                    value = "\n".join(buf)
+                    if quote_char == '"':
+                        value = value.replace('\\"', '"')
+                    is_quoted = True
+                    idx = scan_idx
+                else:
+                    findings.append(
+                        Finding(
+                            rule_id="ENV005",
+                            severity="error",
+                            message=f"Unterminated quote for key '{key}'.",
+                            file_path=file_path,
+                            line=line_no,
+                            variable=key,
+                            hint=f"Close the {quote_char} quote starting on line {line_no}.",
+                        )
                     )
-                )
-                value = val_work[1:]
+                    value = val_work[1:]
+                    idx += 1
         else:
             value = _strip_inline_comment(val_work)
             if " " in value or "\t" in value:
@@ -132,6 +180,7 @@ def parse_dotenv_text(
                         hint="Wrap values containing spaces in double or single quotes.",
                     )
                 )
+            idx += 1
 
         entries.append(
             EnvEntry(
@@ -147,7 +196,9 @@ def parse_dotenv_text(
     return entries, findings
 
 
-def parse_dotenv_file(path: Path, rel_root: Path | None = None) -> Tuple[List[EnvEntry], List[Finding]]:
+def parse_dotenv_file(
+    path: Path, rel_root: Path | None = None
+) -> Tuple[List[EnvEntry], List[Finding]]:
     """Read and parse a .env file from disk."""
     display_path = str(path.relative_to(rel_root)) if rel_root else str(path)
     text = path.read_text(encoding="utf-8", errors="replace")

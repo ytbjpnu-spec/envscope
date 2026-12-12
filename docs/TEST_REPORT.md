@@ -9,3 +9,7 @@
   - `diff` secret redaction & `--exit-code`, `sync` dry-run/`--write`, `codegen` (`compile()` verified), SARIF 2.1.0 & JSON outputs
 - **Packaging**: PASS (`pip install --no-deps --no-build-isolation -e .` built wheel and installed `envscope 0.2.0`)
 - **GitHub Actions CI**: PASS across Python 3.10, 3.11, 3.12, and 3.13 (`https://github.com/ytbjpnu-spec/envscope/actions/runs/49037118786`)
+
+## 2026-12-13 — Multiline .env Upgrade Verification
+- **Local `unittest`**: PASS (15 / 15 tests passed)
+  - Added `test_multiline_quoted_and_escaped_values` and `test_multiline_private_key_caught_by_security_audit`.

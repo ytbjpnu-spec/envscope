@@ -63,6 +63,36 @@ class TestDotenvParser(unittest.TestCase):
         self.assertGreaterEqual(len(entries), 4)
 
 
+
+    def test_multiline_quoted_and_escaped_values(self) -> None:
+        text = (
+            'CERT="line1\n'
+            'line2\n'
+            'line3"\n'
+            'ESCAPED="hello \\"world\\""\n'
+            "AFTER=ok\n"
+        )
+        entries, findings = parse_dotenv_text(text, ".env")
+        self.assertEqual(len(findings), 0)
+        by_name = {e.name: e for e in entries}
+        self.assertEqual(by_name["CERT"].value, "line1\nline2\nline3")
+        self.assertEqual(by_name["CERT"].line, 1)
+        self.assertEqual(by_name["ESCAPED"].value, 'hello "world"')
+        self.assertEqual(by_name["AFTER"].value, "ok")
+
+    def test_multiline_private_key_caught_by_security_audit(self) -> None:
+        text = (
+            'PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n'
+            'MIIEowIBAAKCAQEAtest\n'
+            '-----END RSA PRIVATE KEY-----"\n'
+        )
+        entries, findings = parse_dotenv_text(text, ".env.example")
+        self.assertEqual(len(findings), 0)
+        sec = audit_template_secrets(entries)
+        self.assertEqual(len(sec), 1)
+        self.assertEqual(sec[0].rule_id, "SEC001")
+
+
 class TestCodeScanner(unittest.TestCase):
     def test_python_ast_and_framework_extractors(self) -> None:
         src = """
