@@ -42,9 +42,9 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/OWNER/envscope"
-Repository = "https://github.com/OWNER/envscope"
-Issues = "https://github.com/OWNER/envscope/issues"
+Homepage = "https://github.com/ytbjpnu-spec/envscope"
+Repository = "https://github.com/ytbjpnu-spec/envscope"
+Issues = "https://github.com/ytbjpnu-spec/envscope/issues"
 
 [project.scripts]
 envscope = "envscope.cli:main"

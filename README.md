@@ -23,7 +23,7 @@ pip install envscope
 Or run directly from source with zero dependencies:
 
 ```bash
-git clone https://github.com/OWNER/envscope.git
+git clone https://github.com/ytbjpnu-spec/envscope.git
 cd envscope
 PYTHONPATH=src python3 -m envscope --help
 ```
@@ -134,7 +134,7 @@ EXTERNAL_HOOK_URL=https://hooks.example.com  # envscope: ignore DRF002
 
 ```yaml
 - name: Run envscope audit
-  uses: OWNER/envscope@v0.2.0
+  uses: ytbjpnu-spec/envscope@v0.2.0
   with:
     path: "."
     format: "sarif"

@@ -7,7 +7,7 @@ Thank you for considering contributing to `envscope`!
 `envscope` has zero runtime dependencies and runs on Python 3.9+.
 
 ```bash
-git clone https://github.com/OWNER/envscope.git
+git clone https://github.com/ytbjpnu-spec/envscope.git
 cd envscope
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```

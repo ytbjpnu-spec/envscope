@@ -101,7 +101,7 @@ def format_sarif(report: AuditReport) -> str:
                     "driver": {
                         "name": "envscope",
                         "version": __version__,
-                        "informationUri": "https://github.com/OWNER/envscope",
+                        "informationUri": "https://github.com/ytbjpnu-spec/envscope",
                         "rules": rules_meta,
                     }
                 },
