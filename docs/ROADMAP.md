@@ -18,7 +18,7 @@
 ## Phase 3: Real-World Hardening & Distribution (v0.3.0) — IN PROGRESS
 - [ ] Run `envscope` on real popular OSS repos to audit and fix edge cases (multiline `.env`, Helm `values.yaml`, monorepo nested `.env.example`)
 - [ ] Expand test suite to 30+ unit & integration tests
-- [ ] Publish `envscope` to PyPI via Trusted Publishing (OIDC) and create GitHub Release with wheel/sdist
+- [x] Publish `envscope-cli` to PyPI via Trusted Publishing (OIDC) and create GitHub Release `v0.2.0` with wheel/sdist
 - [ ] Publish GitHub Action to GitHub Marketplace
 - [ ] Prepare genuine upstream OSS contribution PR candidates for maintainer review
 

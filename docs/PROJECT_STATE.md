@@ -7,7 +7,7 @@
 - **Language / Runtime**: Python 3.9+ (Zero runtime dependencies, stdlib only)
 - **GitHub Repository**: https://github.com/ytbjpnu-spec/envscope (Public, live)
 - **GitHub Actions CI**: Passing (Python 3.10, 3.11, 3.12, 3.13)
-- **PyPI Package**: Not yet published (release workflow ready with `vars.PYPI_PUBLISH == 'true'`)
+- **PyPI Package**: Live on PyPI (`envscope-cli==0.2.0`, https://pypi.org/project/envscope-cli/)
 
 ## Summary
 `envscope` is a zero-dependency cross-language environment variable contract, code-to-config drift auditor, safe `.env` differ, and typed stub generator.
@@ -22,5 +22,5 @@
 ## Next Priorities
 1. Test `envscope` against real-world popular open-source repositories to measure and eliminate false positives/negatives.
 2. Add multiline `.env` values, Helm `values.yaml`, and `envscope.toml` schema validation improvements.
-3. Configure PyPI Trusted Publishing (OIDC) and publish `envscope` to PyPI and GitHub Marketplace.
+3. Publish `envscope` GitHub Action to GitHub Marketplace and monitor PyPI downloads.
 4. Identify genuine upstream open-source bug/test/doc contribution opportunities (staged for maintainer review before any external PR).
