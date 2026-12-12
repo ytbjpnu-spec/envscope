@@ -17,7 +17,7 @@ Configuration drift causes silent production outages:
 ## Installation
 
 ```bash
-pip install envscope
+pip install envscope-cli
 ```
 
 Or run directly from source with zero dependencies:

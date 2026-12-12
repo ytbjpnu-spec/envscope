@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "envscope"
+name = "envscope-cli"
 version = "0.2.0"
 description = "Zero-dependency cross-language environment variable contract, code-to-config drift auditor, and typed stub generator."
 readme = "README.md"
