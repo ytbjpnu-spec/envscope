@@ -1,0 +1,11 @@
+# TEST_REPORT.md
+
+## 2026-12-13 — v0.2.0 Verification
+- **Local `unittest`**: PASS (13 / 13 tests passed in 0.017s)
+  - `.env` parser & syntax hygiene (`ENV001`–`ENV006`)
+  - Python AST + Pydantic `BaseSettings` + `django-environ`/`environs` + multi-language JS/TS destructuring, Go `viper`, Rust, Dockerfile, K8s YAML, GitHub Actions
+  - Secret redaction (`SEC001`–`SEC002`) & zero-network-call guarantee (`socket.socket` monkeypatch)
+  - Multi-environment `--profile`, inline `# envscope: ignore`, numeric `min`/`max`, regex `pattern`, `email`
+  - `diff` secret redaction & `--exit-code`, `sync` dry-run/`--write`, `codegen` (`compile()` verified), SARIF 2.1.0 & JSON outputs
+- **Packaging**: PASS (`pip install --no-deps --no-build-isolation -e .` built wheel and installed `envscope 0.2.0`)
+- **GitHub Actions CI**: PASS across Python 3.10, 3.11, 3.12, and 3.13 (`https://github.com/ytbjpnu-spec/envscope/actions/runs/49037118786`)
