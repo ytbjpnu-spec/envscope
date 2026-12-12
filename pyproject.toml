@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "envscope"
+version = "0.1.0"
+description = "Zero-dependency cross-language environment variable contract, code-to-config drift auditor, and typed stub generator."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [
+    {name = "envscope contributors"}
+]
+keywords = [
+    "dotenv",
+    "env",
+    "environment-variables",
+    "linter",
+    "static-analysis",
+    "drift",
+    "security",
+    "sarif",
+    "ci",
+    "devtools",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/OWNER/envscope"
+Repository = "https://github.com/OWNER/envscope"
+Issues = "https://github.com/OWNER/envscope/issues"
+
+[project.scripts]
+envscope = "envscope.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

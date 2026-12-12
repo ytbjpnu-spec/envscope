@@ -1,0 +1,26 @@
+name: "envscope Audit"
+description: "Audit cross-language environment variable drift, contracts, and template secrets."
+inputs:
+  path:
+    description: "Repository directory to audit"
+    required: false
+    default: "."
+  format:
+    description: "Output format: text, json, or sarif"
+    required: false
+    default: "text"
+  strict:
+    description: "Fail on warnings as well as errors (true/false)"
+    required: false
+    default: "false"
+runs:
+  using: "composite"
+  steps:
+    - name: Run envscope
+      shell: bash
+      run: |
+        ARGS=("check" "${{ inputs.path }}" "--format" "${{ inputs.format }}")
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          ARGS+=("--strict")
+        fi
+        PYTHONPATH="${{ github.action_path }}/src" python3 -m envscope "${ARGS[@]}"

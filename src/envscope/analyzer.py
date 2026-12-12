@@ -1,0 +1,155 @@
+"""Core cross-source drift and audit engine for envscope."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional, Set
+
+from envscope.code_scanner import scan_repository
+from envscope.contract import load_contract, validate_entries_against_contract
+from envscope.dotenv_parser import parse_dotenv_file
+from envscope.models import AuditReport, ContractRule, EnvEntry, Finding
+from envscope.security import audit_template_secrets
+
+DEFAULT_TEMPLATE_CANDIDATES = (".env.example", ".env.template", ".env.sample")
+DEFAULT_CONTRACT_NAME = "envscope.toml"
+
+
+def _find_first_existing(root: Path, candidates: tuple[str, ...]) -> Optional[Path]:
+    for name in candidates:
+        p = root / name
+        if p.is_file():
+            return p
+    return None
+
+
+def run_audit(
+    root: Path,
+    template_path: Optional[Path] = None,
+    env_path: Optional[Path] = None,
+    contract_path: Optional[Path] = None,
+    ignore_dirs: Optional[Set[str]] = None,
+    ignore_vars: Optional[Set[str]] = None,
+    include_builtins: bool = False,
+) -> AuditReport:
+    """Run a full cross-source environment variable audit on a repository."""
+    root = root.resolve()
+    report = AuditReport(root=str(root))
+
+    # 1. Load optional envscope.toml contract
+    effective_contract = contract_path or (
+        root / DEFAULT_CONTRACT_NAME if (root / DEFAULT_CONTRACT_NAME).is_file() else None
+    )
+    rules: Dict[str, ContractRule] = {}
+    ignored_vars_set: Set[str] = set(ignore_vars or ())
+    extra_ignore_dirs: Set[str] = set(ignore_dirs or ())
+
+    if effective_contract and effective_contract.is_file():
+        rules, settings = load_contract(effective_contract)
+        cfg_ignore_vars = settings.get("ignore_vars", [])
+        if isinstance(cfg_ignore_vars, list):
+            ignored_vars_set.update(str(v) for v in cfg_ignore_vars)
+        cfg_ignore_dirs = settings.get("ignore_dirs", [])
+        if isinstance(cfg_ignore_dirs, list):
+            extra_ignore_dirs.update(str(d) for d in cfg_ignore_dirs)
+
+    # 2. Scan repository source & infra files
+    code_refs, scanned_files = scan_repository(
+        root,
+        ignore_dirs=extra_ignore_dirs,
+        include_builtins=include_builtins,
+    )
+    code_refs = [r for r in code_refs if r.name not in ignored_vars_set]
+    report.code_references = code_refs
+    report.scanned_files = scanned_files
+
+    # 3. Parse template file (.env.example / .env.template / .env.sample)
+    effective_template = template_path or _find_first_existing(root, DEFAULT_TEMPLATE_CANDIDATES)
+    template_entries: List[EnvEntry] = []
+    if effective_template and effective_template.is_file():
+        template_entries, parse_findings = parse_dotenv_file(effective_template, rel_root=root)
+        report.declared_entries = template_entries
+        report.findings.extend(parse_findings)
+        # Security audit on tracked template
+        report.findings.extend(audit_template_secrets(template_entries, rules))
+
+    # 4. Cross-source drift checks (Code <-> Template / Contract)
+    declared_names: Set[str] = {e.name for e in template_entries} | set(rules.keys())
+    code_var_map: Dict[str, List] = {}
+    for ref in code_refs:
+        code_var_map.setdefault(ref.name, []).append(ref)
+
+    if effective_template or rules:
+        # Undeclared variables: used in code but missing from template/contract
+        for var_name, refs in sorted(code_var_map.items()):
+            if var_name not in declared_names:
+                first_ref = refs[0]
+                all_have_defaults = all(r.has_default for r in refs)
+                severity = "warning" if all_have_defaults else "error"
+                report.findings.append(
+                    Finding(
+                        rule_id="DRF001",
+                        severity=severity,
+                        message=(
+                            f"Environment variable '{var_name}' is referenced in code "
+                            f"({first_ref.file_path}:{first_ref.line}) but not declared in "
+                            f"template or contract."
+                        ),
+                        file_path=first_ref.file_path,
+                        line=first_ref.line,
+                        variable=var_name,
+                        hint=f"Declare '{var_name}' in .env.example or envscope.toml (or add to ignore_vars).",
+                    )
+                )
+
+        # Dead/unused variables: declared in template but never referenced in code
+        for entry in template_entries:
+            if entry.name in ignored_vars_set:
+                continue
+            if entry.name not in code_var_map:
+                report.findings.append(
+                    Finding(
+                        rule_id="DRF002",
+                        severity="warning",
+                        message=(
+                            f"Declared variable '{entry.name}' in {entry.file_path} "
+                            f"is not referenced in scanned source files."
+                        ),
+                        file_path=entry.file_path,
+                        line=entry.line,
+                        variable=entry.name,
+                        hint="Remove stale config keys or add intentionally external keys to ignore_vars.",
+                    )
+                )
+
+    # 5. Validate live .env file if explicitly provided (or present alongside contract)
+    effective_env = env_path
+    if effective_env and effective_env.is_file():
+        env_entries, env_parse_findings = parse_dotenv_file(effective_env, rel_root=root)
+        report.findings.extend(env_parse_findings)
+
+        env_label = str(effective_env.relative_to(root)) if effective_env.is_relative_to(root) else str(effective_env)
+        if rules:
+            report.findings.extend(
+                validate_entries_against_contract(env_entries, rules, env_label)
+            )
+        elif template_entries:
+            env_names = {e.name for e in env_entries}
+            for tmpl_entry in template_entries:
+                if tmpl_entry.name not in env_names:
+                    report.findings.append(
+                        Finding(
+                            rule_id="DRF003",
+                            severity="error",
+                            message=(
+                                f"Variable '{tmpl_entry.name}' declared in {tmpl_entry.file_path} "
+                                f"is missing from {env_label}."
+                            ),
+                            file_path=env_label,
+                            line=1,
+                            variable=tmpl_entry.name,
+                            hint=f"Add '{tmpl_entry.name}' to {env_label}.",
+                        )
+                    )
+
+    return report

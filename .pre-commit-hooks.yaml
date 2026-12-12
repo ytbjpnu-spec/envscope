@@ -1,0 +1,6 @@
+- id: envscope
+  name: envscope environment variable audit
+  description: Audit code-to-config env drift, contracts, and template secrets
+  entry: envscope check .
+  language: python
+  pass_filenames: false
