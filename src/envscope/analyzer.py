@@ -45,6 +45,7 @@ def run_audit(
     ignore_dirs: Optional[Set[str]] = None,
     ignore_vars: Optional[Set[str]] = None,
     include_builtins: bool = False,
+    exclude_tests: bool = False,
 ) -> AuditReport:
     """Run a full cross-source environment variable audit on a repository."""
     root = root.resolve()
@@ -66,6 +67,8 @@ def run_audit(
         cfg_ignore_dirs = settings.get("ignore_dirs", [])
         if isinstance(cfg_ignore_dirs, list):
             extra_ignore_dirs.update(str(d) for d in cfg_ignore_dirs)
+        if settings.get("exclude_tests") is True:
+            exclude_tests = True
     elif profile:
         raise ValueError(
             f"Profile '{profile}' was requested, but no envscope.toml contract was found."
@@ -76,6 +79,7 @@ def run_audit(
         root,
         ignore_dirs=extra_ignore_dirs,
         include_builtins=include_builtins,
+        exclude_tests=exclude_tests,
     )
     code_refs = [r for r in code_refs if r.name not in ignored_vars_set]
     report.code_references = code_refs

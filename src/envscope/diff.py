@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 
 from envscope.dotenv_parser import parse_dotenv_file
 from envscope.models import ContractRule
-from envscope.security import is_sensitive_var_name
+from envscope.security import should_redact_value
 
 
 @dataclass(frozen=True)
@@ -58,10 +58,8 @@ class EnvDiffResult:
         }
 
 
-def _is_secret(name: str, rules: Optional[Dict[str, ContractRule]]) -> bool:
-    if rules and name in rules and rules[name].secret:
-        return True
-    return is_sensitive_var_name(name)
+def _is_secret_rule(name: str, rules: Optional[Dict[str, ContractRule]]) -> bool:
+    return bool(rules and name in rules and rules[name].secret)
 
 
 def diff_env_files(
@@ -82,9 +80,10 @@ def diff_env_files(
     for key in all_keys:
         in_left = key in left_map
         in_right = key in right_map
-        secret = _is_secret(key, rules)
+        rule_secret = _is_secret_rule(key, rules)
 
         if in_left and not in_right:
+            secret = should_redact_value(key, left_map[key], is_secret_rule=rule_secret)
             result.changes.append(
                 DiffChange(
                     name=key,
@@ -95,6 +94,7 @@ def diff_env_files(
                 )
             )
         elif in_right and not in_left:
+            secret = should_redact_value(key, right_map[key], is_secret_rule=rule_secret)
             result.changes.append(
                 DiffChange(
                     name=key,
@@ -105,6 +105,9 @@ def diff_env_files(
                 )
             )
         elif compare_values and left_map[key] != right_map[key]:
+            secret = should_redact_value(
+                key, left_map[key], is_secret_rule=rule_secret
+            ) or should_redact_value(key, right_map[key], is_secret_rule=rule_secret)
             result.changes.append(
                 DiffChange(
                     name=key,

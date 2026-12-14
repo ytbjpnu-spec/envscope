@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from envscope.models import ContractRule, EnvEntry, Finding
+from envscope.security import should_redact_value
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -162,7 +163,7 @@ def validate_entries_against_contract(
         if val == "":
             continue
 
-        display_val = "[redacted]" if rule.secret else repr(val)
+        display_val = "[redacted]" if should_redact_value(name, val, is_secret_rule=rule.secret) else repr(val)
 
         if rule.var_type == "int":
             try:

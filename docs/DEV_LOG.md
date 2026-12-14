@@ -12,3 +12,11 @@
 - Upgraded `src/envscope/dotenv_parser.py` to support multiline quoted `.env` values (e.g., PEM certificates, multiline JSON) and escaped double quotes (`\"`).
 - Added unit tests for multiline values, escaped quotes, and multiline private-key secret detection (`15 / 15` tests passing).
 - Verified end-to-end headless GitHub push and CI validation using the read-only Drive token workflow with GitHub browser logged out.
+
+## 2026-12-14 (Security Redaction Hardening & Real-World Repo Benchmarking)
+- Benchmarked `envscope` against real-world public repositories (`pallets/flask` and `fastapi/full-stack-fastapi-template`) to identify practical false positives and UX gaps.
+- Hardened defense-in-depth secret redaction (`should_redact_value` in `src/envscope/security.py`):
+  - Added URL-embedded credential detection (`scheme://user:pass@host`) for `SEC001` template auditing (while allowing safe dev placeholders).
+  - Applied automatic value redaction to `contract.py` (`CTR003`/`CTR004`) and `diff.py` (`--values` text/JSON) so sensitive variable names, known API key patterns, and URL credentials are never printed even when `secret = true` is omitted in `envscope.toml`.
+- Added `--exclude-tests` to `check`, `scan`, `sync`, and `init` (plus `exclude_tests = true` in `envscope.toml` `[settings]`), expanded runtime built-in filters (`PYTHONUNBUFFERED`, `PYTHONSTARTUP`, `UV_*`, `PIP_*`, `DEBIAN_FRONTEND`), and added `--format json` to `envscope scan`.
+- Removed non-engineering internal notes from public `docs/` to keep the public repository focused on software development and maintenance.

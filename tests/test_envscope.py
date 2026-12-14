@@ -372,5 +372,130 @@ class TestDiffSyncCodegenAndCLI(unittest.TestCase):
             self.assertGreater(json.loads(format_json(report))["summary"]["warnings"], 0)
 
 
+
+
+class TestSecretRedactionHardeningAndRealWorldFilters(unittest.TestCase):
+    def test_contract_validation_never_leaks_secret_even_without_secret_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_key = "sk-proj-" + "AbCdEf1234567890" * 2
+            fake_db_pass = "UltraSecretDbPass987!"
+            (root / "envscope.toml").write_text(
+                "[vars.API_TOKEN]\n"
+                'type = "int"\n'
+                "required = true\n"
+                "[vars.CUSTOM_ENDPOINT]\n"
+                'type = "enum"\n'
+                'choices = ["a", "b"]\n'
+                "[vars.DATABASE_URL]\n"
+                'type = "enum"\n'
+                'choices = ["sqlite:///local.db"]\n',
+                encoding="utf-8",
+            )
+            env_file = root / ".env"
+            env_file.write_text(
+                f"API_TOKEN=not-an-int-secret-val\n"
+                f"CUSTOM_ENDPOINT={fake_key}\n"
+                f"DATABASE_URL=postgres://admin:{fake_db_pass}@db.internal:5432/app\n",
+                encoding="utf-8",
+            )
+            report = run_audit(root, env_path=env_file)
+            rendered_all = format_text(report) + format_json(report) + format_sarif(report)
+            self.assertGreaterEqual(report.error_count, 3)
+            self.assertNotIn("not-an-int-secret-val", rendered_all)
+            self.assertNotIn(fake_key, rendered_all)
+            self.assertNotIn(fake_db_pass, rendered_all)
+            self.assertIn("[redacted]", rendered_all)
+
+    def test_diff_redacts_embedded_url_credentials_and_known_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left = root / ".env.staging"
+            right = root / ".env.prod"
+            left_pw = "StageDbPass_12345"
+            right_pw = "ProdDbPass_98765"
+            fake_tok = "github_pat_" + "A1b2C3d4E5f6G7h8I9j0K1"
+            left.write_text(
+                f"DATABASE_URL=postgres://svc:{left_pw}@stage.db:5432/app\n"
+                "FEATURE_FLAG=off\n",
+                encoding="utf-8",
+            )
+            right.write_text(
+                f"DATABASE_URL=postgres://svc:{right_pw}@prod.db:5432/app\n"
+                f"MISC_CONFIG={fake_tok}\n"
+                "FEATURE_FLAG=on\n",
+                encoding="utf-8",
+            )
+            diff_res = diff_env_files(left, right, compare_values=True)
+            out_txt = format_diff_text(diff_res)
+            out_json = format_diff_json(diff_res)
+            self.assertNotIn(left_pw, out_txt + out_json)
+            self.assertNotIn(right_pw, out_txt + out_json)
+            self.assertNotIn(fake_tok, out_txt + out_json)
+            self.assertIn("DATABASE_URL: [redacted] -> [redacted]", out_txt)
+            self.assertIn("FEATURE_FLAG: off -> on", out_txt)
+
+    def test_template_audit_flags_real_url_credentials_but_allows_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_pw = "Pr0d_Sup3r_S3cr3t!"
+            tmpl = root / ".env.example"
+            tmpl.write_text(
+                "SAFE_DB_URL=postgres://postgres:changeme@localhost:5432/dev\n"
+                "LOCAL_DB_URL=postgres://postgres:postgres@localhost:5432/dev\n"
+                f"LEAKED_DB_URL=postgres://admin:{real_pw}@prod.db.internal:5432/app\n",
+                encoding="utf-8",
+            )
+            report = run_audit(root)
+            sec_findings = [f for f in report.findings if f.rule_id == "SEC001"]
+            self.assertEqual([f.variable for f in sec_findings], ["LEAKED_DB_URL"])
+            self.assertNotIn(real_pw, format_text(report) + format_json(report))
+
+    def test_exclude_tests_flag_and_contract_setting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text('import os\nos.environ["PROD_VAR"]\n', encoding="utf-8")
+            (root / "tests").mkdir()
+            (root / "tests" / "test_app.py").write_text(
+                'import os\nos.environ["TEST_ONLY_VAR"]\n', encoding="utf-8"
+            )
+            (root / "widget.test.ts").write_text(
+                "const x = process.env.JS_TEST_VAR;\n", encoding="utf-8"
+            )
+            refs_all, _, _ = scan_repository(root, exclude_tests=False)
+            refs_prod, _, _ = scan_repository(root, exclude_tests=True)
+            self.assertEqual({r.name for r in refs_all}, {"PROD_VAR", "TEST_ONLY_VAR", "JS_TEST_VAR"})
+            self.assertEqual({r.name for r in refs_prod}, {"PROD_VAR"})
+
+            # Also verify envscope.toml [settings] exclude_tests = true
+            (root / ".env.example").write_text("PROD_VAR=ok\n", encoding="utf-8")
+            (root / "envscope.toml").write_text("[settings]\nexclude_tests = true\n", encoding="utf-8")
+            report = run_audit(root)
+            self.assertEqual(report.error_count, 0)
+            self.assertEqual(report.warning_count, 0)
+
+    def test_scan_json_format_and_runtime_builtin_filtering(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Dockerfile").write_text(
+                "FROM python:3.12\nENV PYTHONUNBUFFERED=1\nENV UV_LINK_MODE=copy\nENV APP_MODE=prod\n",
+                encoding="utf-8",
+            )
+            (root / "app.py").write_text(
+                'import os\nos.getenv("PYTHONSTARTUP")\nos.environ["APP_MODE"]\n',
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["scan", str(root), "--format", "json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(list(data["variables"].keys()), ["APP_MODE"])
+            self.assertEqual(data["variable_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -54,9 +54,36 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "RUNNER_TEMP",
     "NODE_ENV",
     "PYTHONPATH",
+    "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONSTARTUP",
+    "PYTHONIOENCODING",
+    "PYTHONUTF8",
+    "UV_COMPILE_BYTECODE",
+    "UV_LINK_MODE",
+    "PIP_NO_CACHE_DIR",
+    "PIP_DISABLE_PIP_VERSION_CHECK",
+    "DEBIAN_FRONTEND",
     "VIRTUAL_ENV",
     "TZ",
 }
+
+TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs"}
+
+
+def is_test_path(rel_path: Path) -> bool:
+    """Return True if a repository-relative file path belongs to a test suite."""
+    parts_lower = {p.lower() for p in rel_path.parts[:-1]}
+    if parts_lower & TEST_DIR_NAMES:
+        return True
+    name = rel_path.name.lower()
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name.endswith(("_test.py", "_test.go", ".test.js", ".test.ts", ".test.jsx", ".test.tsx")):
+        return True
+    if name.endswith((".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx")):
+        return True
+    return False
 
 # Inline suppression comment: `# envscope: ignore` or `// envscope: ignore DRF001, DRF002`
 IGNORE_COMMENT_PATTERN = re.compile(
@@ -406,6 +433,7 @@ def scan_repository(
     root: Path,
     ignore_dirs: Set[str] | None = None,
     include_builtins: bool = False,
+    exclude_tests: bool = False,
 ) -> Tuple[List[EnvReference], int, Dict[str, Dict[int, Set[str]]]]:
     """Walk a repository and return (references, scanned_file_count, ignores_by_file)."""
     excluded = set(DEFAULT_IGNORE_DIRS)
@@ -446,6 +474,8 @@ def scan_repository(
                 or name_lower.startswith("dockerfile.")
             )
             if not is_supported:
+                continue
+            if exclude_tests and is_test_path(file_path.relative_to(root)):
                 continue
             refs, file_ignores = scan_file(file_path, root)
             scanned_count += 1

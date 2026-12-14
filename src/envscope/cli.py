@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -56,11 +57,18 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include common OS/CI built-in variables like PATH and CI",
     )
+    p_check.add_argument(
+        "--exclude-tests",
+        action="store_true",
+        help="Skip test directories and test files when scanning source code",
+    )
 
     # scan command
     p_scan = sub.add_parser("scan", help="List all environment variables referenced in source/config files.")
     p_scan.add_argument("path", nargs="?", default=".", help="Repository root directory (default: .)")
     p_scan.add_argument("--include-builtins", action="store_true", help="Include OS/CI built-in variables")
+    p_scan.add_argument("--exclude-tests", action="store_true", help="Skip test directories and test files")
+    p_scan.add_argument("--format", choices=("text", "json"), default="text", help="Output format (default: text)")
 
     # diff command
     p_diff = sub.add_parser("diff", help="Compare two .env files with automatic secret redaction.")
@@ -76,6 +84,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("path", nargs="?", default=".", help="Repository root directory (default: .)")
     p_sync.add_argument("--template", type=Path, default=None, help="Target template file (default: .env.example)")
     p_sync.add_argument("--write", action="store_true", help="Write changes to the template file (dry-run by default)")
+    p_sync.add_argument("--exclude-tests", action="store_true", help="Skip test directories and test files")
 
     # init command
     p_init = sub.add_parser("init", help="Generate starter envscope.toml or .env.example from code.")
@@ -87,6 +96,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Generate 'contract' (envscope.toml) or 'dotenv' (.env.example)",
     )
     p_init.add_argument("--output", "-o", type=Path, default=None, help="Write output to file instead of stdout")
+    p_init.add_argument("--exclude-tests", action="store_true", help="Skip test directories and test files")
 
     # codegen command
     p_gen = sub.add_parser("codegen", help="Generate typed Python or TypeScript config stubs.")
@@ -137,6 +147,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 contract_path=args.contract,
                 profile=args.profile,
                 include_builtins=args.include_builtins,
+                exclude_tests=args.exclude_tests,
             )
         except ValueError as exc:
             print(f"Configuration error: {exc}", file=sys.stderr)
@@ -156,8 +167,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "scan":
-        refs, scanned, _ = scan_repository(root, include_builtins=args.include_builtins)
+        refs, scanned, _ = scan_repository(
+            root,
+            include_builtins=args.include_builtins,
+            exclude_tests=args.exclude_tests,
+        )
         unique_names = sorted({r.name for r in refs})
+        if args.format == "json":
+            grouped = {}
+            for name in unique_names:
+                grouped[name] = [
+                    {
+                        "file": r.file_path,
+                        "line": r.line,
+                        "source_kind": r.source_kind,
+                        "has_default": r.has_default,
+                    }
+                    for r in refs
+                    if r.name == name
+                ]
+            payload = {
+                "root": str(root),
+                "scanned_files": scanned,
+                "variable_count": len(unique_names),
+                "variables": grouped,
+            }
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
         print(f"Scanned {scanned} file(s); found {len(unique_names)} unique variable(s):")
         for name in unique_names:
             locs = [f"{r.file_path}:{r.line}" for r in refs if r.name == name]
@@ -165,7 +201,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "sync":
-        refs, _, _ = scan_repository(root)
+        refs, _, _ = scan_repository(root, exclude_tests=args.exclude_tests)
         target = args.template
         if target is None:
             for cand in DEFAULT_TEMPLATE_CANDIDATES:
@@ -213,7 +249,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "init":
-        refs, _, _ = scan_repository(root)
+        refs, _, _ = scan_repository(root, exclude_tests=args.exclude_tests)
         content = (
             generate_contract_toml(refs)
             if args.target == "contract"

@@ -1,7 +1,7 @@
 # ROADMAP.md
 
 ## Phase 1: Core Engine & MVP (v0.1.0) — COMPLETED (2026-12-13)
-- [x] Research OpenAI Codex for Open Source criteria & ecosystem gaps
+- [x] Research developer tooling ecosystem gaps and design architecture
 - [x] Core data models, strict `.env` parser, multi-language scanner
 - [x] Declarative `envscope.toml` contract validator & zero-leak secret auditor
 - [x] Text, JSON, and SARIF 2.1.0 formatters
@@ -22,7 +22,7 @@
 - [ ] Publish GitHub Action to GitHub Marketplace
 - [ ] Prepare genuine upstream OSS contribution PR candidates for maintainer review
 
-## Phase 4: Community Growth & OpenAI OSS Application Readiness (v0.4.0+)
-- [ ] Track real GitHub stars, PyPI downloads, external issues/PRs, and downstream repos
-- [ ] Respond to real user feedback and ship regular, high-value releases
-- [ ] Draft factual English OpenAI Codex for Open Source application once verifiable adoption metrics are achieved
+## Phase 4: Community Growth & Ecosystem Adoption (v0.4.0+)
+- [ ] Track real-world adoption signals (issues, PRs, downstream integrations, PyPI usage)
+- [ ] Respond to community feedback and ship regular, high-value releases
+- [ ] Publish guides and CI/pre-commit recipes for Python, TypeScript, Go, and Docker teams

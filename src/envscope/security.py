@@ -19,6 +19,9 @@ SECRET_VALUE_PATTERNS: List[tuple[str, re.Pattern[str]]] = [
     ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 ]
 
+# URLs with embedded credentials, e.g. postgres://user:pass@host/db or redis://:pass@host
+URL_CREDENTIAL_PATTERN = re.compile(r"[a-z][a-z0-9+.-]*://([^:/@\s]*):([^@\s]+)@")
+
 SENSITIVE_NAME_TOKENS = (
     "SECRET",
     "TOKEN",
@@ -50,6 +53,22 @@ SAFE_PLACEHOLDER_MARKERS = (
     "${",
 )
 
+SAFE_URL_PASSWORDS = {
+    "pass",
+    "password",
+    "postgres",
+    "mysql",
+    "redis",
+    "root",
+    "admin",
+    "dev",
+    "local",
+    "localhost",
+    "secret",
+    "test",
+    "changeme",
+}
+
 
 def is_sensitive_var_name(name: str) -> bool:
     upper = name.upper()
@@ -61,6 +80,43 @@ def _looks_like_placeholder(value: str) -> bool:
     if not low:
         return True
     return any(marker in low for marker in SAFE_PLACEHOLDER_MARKERS)
+
+
+def has_embedded_url_secret(value: str, *, allow_placeholders: bool = False) -> bool:
+    """Return True if value contains URL-embedded credentials (e.g., scheme://user:pass@host)."""
+    for match in URL_CREDENTIAL_PATTERN.finditer(value):
+        password = match.group(2).strip()
+        if not password:
+            continue
+        if allow_placeholders:
+            if _looks_like_placeholder(password) or password.lower() in SAFE_URL_PASSWORDS:
+                continue
+        return True
+    return False
+
+
+def contains_secret_value(value: str) -> bool:
+    """Return True if value matches any known secret pattern or contains URL credentials."""
+    if not value:
+        return False
+    for _, pat in SECRET_VALUE_PATTERNS:
+        if pat.search(value):
+            return True
+    if has_embedded_url_secret(value, allow_placeholders=False):
+        return True
+    return False
+
+
+def should_redact_value(
+    name: str,
+    value: str,
+    *,
+    is_secret_rule: bool = False,
+) -> bool:
+    """Defense-in-depth check deciding whether a value must be redacted in any output."""
+    if is_secret_rule or is_sensitive_var_name(name):
+        return True
+    return contains_secret_value(value)
 
 
 def _shannon_entropy(text: str) -> float:
@@ -110,6 +166,23 @@ def audit_template_secrets(
                 break
 
         if matched_known:
+            continue
+
+        if has_embedded_url_secret(val, allow_placeholders=True):
+            findings.append(
+                Finding(
+                    rule_id="SEC001",
+                    severity="error",
+                    message=(
+                        f"Possible real URL credentials detected in template variable "
+                        f"'{entry.name}' (value redacted)."
+                    ),
+                    file_path=entry.file_path,
+                    line=entry.line,
+                    variable=entry.name,
+                    hint="Replace embedded password with a placeholder like 'changeme' or '${DB_PASSWORD}'.",
+                )
+            )
             continue
 
         is_secret_var = (
