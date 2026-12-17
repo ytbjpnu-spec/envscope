@@ -28,6 +28,7 @@ class EnvEntry:
     line: int
     is_quoted: bool = False
     has_export_prefix: bool = False
+    is_commented: bool = False
 
 
 @dataclass(frozen=True)

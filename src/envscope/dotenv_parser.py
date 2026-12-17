@@ -9,6 +9,7 @@ from typing import List, Tuple
 from envscope.models import EnvEntry, Finding
 
 KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+COMMENTED_TEMPLATE_PATTERN = re.compile(r"^#\s*(?:(export)\s+)?([A-Z][A-Z0-9_]{1,})=(.*)$")
 
 
 def _strip_inline_comment(raw_value: str) -> str:
@@ -34,7 +35,7 @@ def _find_closing_quote(text: str, quote_char: str, start: int) -> int:
 
 
 def parse_dotenv_text(
-    text: str, file_path: str
+    text: str, file_path: str, include_commented_templates: bool = False
 ) -> Tuple[List[EnvEntry], List[Finding]]:
     """Parse .env content (including multiline quoted values) into EnvEntry items and findings."""
     entries: List[EnvEntry] = []
@@ -49,7 +50,41 @@ def parse_dotenv_text(
         line_no = idx + 1
         raw_line = lines[idx]
         stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
+            idx += 1
+            continue
+        if stripped.startswith("#"):
+            if include_commented_templates:
+                cm = COMMENTED_TEMPLATE_PATTERN.match(stripped)
+                if cm:
+                    c_export = bool(cm.group(1))
+                    c_key = cm.group(2)
+                    c_raw = cm.group(3).lstrip()
+                    c_quoted = False
+                    if len(c_raw) >= 2 and c_raw[0] in ("'", '"'):
+                        q = c_raw[0]
+                        end_q = _find_closing_quote(c_raw, q, 1)
+                        if end_q != -1:
+                            c_val = c_raw[1:end_q]
+                            if q == '"':
+                                c_val = c_val.replace('\\"', '"')
+                            c_quoted = True
+                        else:
+                            c_val = _strip_inline_comment(c_raw)
+                    else:
+                        c_val = _strip_inline_comment(c_raw)
+                    if c_key not in seen_keys:
+                        entries.append(
+                            EnvEntry(
+                                name=c_key,
+                                value=c_val,
+                                file_path=file_path,
+                                line=line_no,
+                                is_quoted=c_quoted,
+                                has_export_prefix=c_export,
+                                is_commented=True,
+                            )
+                        )
             idx += 1
             continue
 
@@ -197,9 +232,10 @@ def parse_dotenv_text(
 
 
 def parse_dotenv_file(
-    path: Path, rel_root: Path | None = None
+    path: Path, rel_root: Path | None = None, include_commented_templates: bool = False
 ) -> Tuple[List[EnvEntry], List[Finding]]:
     """Read and parse a .env file from disk."""
-    display_path = str(path.relative_to(rel_root)) if rel_root else str(path)
+    path = path.resolve()
+    display_path = str(path.relative_to(rel_root.resolve())) if rel_root and path.is_relative_to(rel_root.resolve()) else str(path)
     text = path.read_text(encoding="utf-8", errors="replace")
-    return parse_dotenv_text(text, display_path)
+    return parse_dotenv_text(text, display_path, include_commented_templates=include_commented_templates)

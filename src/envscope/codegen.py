@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Dict, List
 
 from envscope.models import ContractRule, EnvReference
-from envscope.security import is_sensitive_var_name
+from envscope.security import is_sensitive_var_name, should_redact_value
 
 
 def _infer_type_from_name(name: str) -> str:
@@ -37,11 +37,11 @@ def generate_env_example(refs: List[EnvReference]) -> str:
         group = by_name[name]
         first = group[0]
         default_val = next((r.default_value for r in group if r.default_value is not None), None)
-        sensitive = is_sensitive_var_name(name)
+        sensitive = is_sensitive_var_name(name) or (default_val is not None and should_redact_value(name, default_val))
         lines.append(f"# Referenced in {first.file_path}:{first.line}")
         if sensitive:
             lines.append(f"{name}=your_{name.lower()}_here")
-        elif default_val is not None:
+        elif default_val is not None and "\n" not in default_val and "\r" not in default_val:
             lines.append(f"{name}={default_val}")
         else:
             lines.append(f"{name}=")

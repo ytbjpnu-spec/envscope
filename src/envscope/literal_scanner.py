@@ -1,0 +1,318 @@
+"""Conservative, dependency-free literal readers for additional languages.
+
+These token patterns aren't full parsers; dynamic keys and uncertain expressions
+are intentionally left out. String contents are used only for literal keys.
+"""
+from __future__ import annotations
+
+import re
+from bisect import bisect_right
+from typing import List, Tuple
+
+from envscope.models import EnvReference
+
+_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_PROP_NORM = re.compile(r"[^A-Za-z0-9_]+")
+# Multiline strings and comments must win over individual punctuation tokens.
+_INTERP_DQ = r'''"(?:\\.|#\{(?:[^"{}'\\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\.)*\}|[^"\\])*(?:"|\Z)'''
+_PLAIN_DQ = r'''"(?:\\.|[^"\\])*(?:"|\Z)'''
+_COMMON_TAIL = r'''|'(?:\\.|[^'\\])*(?:'|\Z))|(?P<word>[A-Za-z_][A-Za-z0-9_]*[!?]?)|(?P<punct>\?[:?]|->|::|\|\||\S)'''
+_COMMENTS = {
+    "ruby": r"(?P<comment>^=begin\b[\s\S]*?(?:^=end\b[^\n]*|\Z)|\#[^\n]*)|",
+    "elixir": r"(?P<comment>\#[^\n]*)|",
+    "php": r"(?P<comment>/\*[\s\S]*?(?:\*/|\Z)|//[^\n]*|\#[^\n]*)|",
+    "jvm": r"(?P<comment>/\*[\s\S]*?(?:\*/|\Z)|//[^\n]*)|",
+}
+_TOKENIZERS = {
+    lang: re.compile(
+        comment + r'(?P<string>"""[\s\S]*?(?:"""|\Z)|' + (_INTERP_DQ if lang in ("ruby", "elixir") else _PLAIN_DQ) + _COMMON_TAIL,
+        re.M,
+    )
+    for lang, comment in _COMMENTS.items()
+}
+
+
+def _extract_interpolations(raw_string: str) -> List[Tuple[int, str]]:
+    """Extract unescaped #{...} interpolation expressions from double-quoted Ruby/Elixir strings."""
+    if not raw_string.startswith('"'):
+        return []
+    if raw_string.startswith('"""') and len(raw_string) >= 6:
+        start, end = 3, len(raw_string) - 3
+    elif len(raw_string) >= 2:
+        start, end = 1, len(raw_string) - 1
+    else:
+        return []
+
+    results: List[Tuple[int, str]] = []
+    i = start
+    while i < end:
+        ch = raw_string[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "#" and i + 1 < end and raw_string[i + 1] == "{":
+            expr_start = i + 2
+            j = expr_start
+            depth = 1
+            in_q: str | None = None
+            while j < end and depth > 0:
+                c = raw_string[j]
+                if in_q is not None:
+                    if c == "\\":
+                        j += 2
+                        continue
+                    if c == in_q:
+                        in_q = None
+                else:
+                    if c in ("'", '"'):
+                        in_q = c
+                    elif c == "{":
+                        depth += 1
+                    elif c == "}":
+                        depth -= 1
+                        if depth == 0:
+                            results.append((expr_start, raw_string[expr_start:j]))
+                            j += 1
+                            break
+                j += 1
+            i = j
+            continue
+        i += 1
+    return results
+
+
+def _normalize_microprofile_key(raw: str) -> str:
+    norm = _PROP_NORM.sub("_", raw.strip()).strip("_").upper()
+    return norm if norm and _KEY.fullmatch(norm) else ""
+
+
+def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[EnvReference]:
+    # Mask common heredocs without changing line offsets.
+    if lang in ("php", "ruby"):
+        op = r"<<<" if lang == "php" else r"<<[-~]?"
+        heredoc = re.compile(op + r"""\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[^\n]*\n[\s\S]*?^\s*\1;?\s*$""", re.M)
+        text = heredoc.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group()), text)
+    tokens = [m for m in _TOKENIZERS[lang].finditer(text) if m.lastgroup != "comment"]
+    values = [m.group(0) for m in tokens]
+    line_starts = [-1] + [m.start() for m in re.finditer("\n", text)]
+    refs: List[EnvReference] = []
+    n = len(tokens)
+
+    def is_literal(i: int) -> bool:
+        return (i < n and tokens[i].lastgroup == "string"
+                and len(values[i]) >= 2 and bool(_KEY.fullmatch(values[i][1:-1])))
+
+    def at(i: int) -> str:
+        return values[i] if i < n else ""
+
+    def find_closing_paren(open_idx: int) -> int:
+        depth = 0
+        for idx in range(open_idx, n):
+            if values[idx] == "(":
+                depth += 1
+            elif values[idx] == ")":
+                depth -= 1
+                if depth == 0:
+                    return idx
+        return -1
+
+    for i, token in enumerate(values):
+        # Scan Ruby/Elixir double-quoted string interpolations #{...} (ENV-029, ENV-038)
+        if lang in ("ruby", "elixir") and tokens[i].lastgroup == "string" and "#{" in token:
+            for rel_off, expr in _extract_interpolations(token):
+                sub_line_offset = line_offset + text.count("\n", 0, tokens[i].start() + rel_off)
+                refs.extend(_scan_tokens(expr, path, lang, sub_line_offset))
+            continue
+
+        k = -1
+        has_default = False
+        if lang == "ruby" and token == "ENV" and (i == 0 or values[i-1] not in (".", "::")):
+            if at(i+1) == "[" and is_literal(i+2) and at(i+3) == "]":
+                k = i+2
+                has_default = (
+                    at(i+4) == "||"
+                    or (at(i+4) == "." and at(i+5) in ("present?", "blank?", "nil?", "empty?", "presence"))
+                )
+            elif at(i+1) == "." and at(i+2) == "fetch":
+                # Parenthesized literal calls and simple no-parens Ruby calls.
+                k = i+4 if at(i+3) == "(" else i+3
+                if not is_literal(k):
+                    continue
+                after = at(k+1)
+                if at(i+3) == "(" and after not in (",", ")"):
+                    continue
+                if at(i+3) != "(" and after not in (",", ")", ";", "", "do", "{", "||"):
+                    if k+1 < n and "\n" not in text[tokens[k].end():tokens[k+1].start()]:
+                        continue
+                has_default = after == "," or (after == ")" and at(k+2) in ("{", "do", "||"))
+        elif lang == "php" and token in ("env", "getenv") and (i == 0 or values[i-1] not in ("->", "::", "function", "$", ".")):
+            if at(i+1) == "(" and is_literal(i+2) and at(i+3) in (",", ")"):
+                k = i+2
+                # Laravel env() and PHP getenv() return null/false when unset without throwing (ENV-036, ENV-052).
+                close_idx = i+3 if at(i+3) == ")" else find_closing_paren(i+1)
+                has_fallback_op = close_idx != -1 and at(close_idx + 1) in ("??", "?:")
+                has_default = token == "env" or has_fallback_op
+        elif lang == "php" and token in ("_ENV", "_SERVER") and i and values[i-1] == "$":
+            if at(i+1) == "[" and is_literal(i+2) and at(i+3) == "]":
+                k = i+2
+                has_default = at(i+4) in ("??", "?:")
+        elif lang in ("elixir", "jvm") and token == "System" and at(i+1) == ".":
+            methods = ("get_env", "fetch_env!") if lang == "elixir" else ("getenv",)
+            if at(i+2) in methods and at(i+3) == "(" and is_literal(i+4):
+                if at(i+5) not in (",", ")"):
+                    continue
+                k = i+4
+                if lang == "elixir":
+                    if at(i+5) == ",":
+                        has_default = True
+                    elif at(i+5) == ")" and at(i+6) == "||":
+                        # System.get_env("KEY") || raise ... is required, not defaulted (ENV-039).
+                        has_default = at(i+7) not in ("raise", "throw", "exit")
+                else:
+                    has_default = at(i+5) == ")" and at(i+6) in ("||", "?:")
+        elif lang == "jvm" and token == "@":
+            # MicroProfile / Quarkus @ConfigProperty / @ConfigMapping (ENV-041)
+            ann_idx = i + 1
+            if at(ann_idx + 1) == ":":
+                ann_idx += 2  # Kotlin use-site target, e.g., @param:ConfigProperty
+            ann_name = at(ann_idx)
+            if ann_name in ("ConfigProperty", "ConfigMapping") and at(ann_idx + 1) == "(":
+                close_idx = find_closing_paren(ann_idx + 1)
+                if close_idx != -1:
+                    target_arg = "name" if ann_name == "ConfigProperty" else "prefix"
+                    found_raw: str | None = None
+                    found_default = False
+                    depth = 0
+                    j = ann_idx + 2
+                    while j < close_idx:
+                        v = values[j]
+                        if v == "(":
+                            depth += 1
+                        elif v == ")":
+                            depth -= 1
+                        elif depth == 0:
+                            if v == target_arg and at(j + 1) == "=" and j + 2 < close_idx and tokens[j + 2].lastgroup == "string":
+                                raw_lit = values[j + 2]
+                                if len(raw_lit) >= 2:
+                                    found_raw = raw_lit[1:-1]
+                            elif ann_name == "ConfigProperty" and v == "defaultValue" and at(j + 1) == "=":
+                                if at(j + 2) != "ConfigProperty" and at(j + 4) != "UNCONFIGURED_VALUE":
+                                    found_default = True
+                        j += 1
+                    if found_raw:
+                        norm = _normalize_microprofile_key(found_raw)
+                        if norm:
+                            refs.append(EnvReference(
+                                norm, path,
+                                bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                                "jvm", has_default=found_default,
+                            ))
+            continue
+
+        if k >= 0 and is_literal(k):
+            refs.append(EnvReference(values[k][1:-1], path,
+                        bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                        lang, has_default=has_default))
+    return refs
+
+
+def scan_literal_source(text: str, path: str, suffix: str) -> List[EnvReference]:
+    if suffix in (".erb",):
+        refs = []
+        for m in re.finditer(r"<%(?![#%])(?:[-=])?([\s\S]*?)%>", text):
+            refs.extend(_scan_tokens(m.group(1), path, "ruby", text.count("\n", 0, m.start(1))))
+        return refs
+    if suffix == ".php":
+        refs = []
+        for m in re.finditer(r"<\?(?:php\b|=)([\s\S]*?)(?:\?>|\Z)", text, re.I):
+            refs.extend(_scan_tokens(m.group(1), path, "php", text.count("\n", 0, m.start(1))))
+        return refs
+    if suffix in (".rb", ".rake"):
+        return _scan_tokens(text, path, "ruby")
+    if suffix in (".ex", ".exs"):
+        return _scan_tokens(text, path, "elixir")
+    if suffix in (".kt", ".kts", ".java"):
+        return _scan_tokens(text, path, "jvm")
+    refs = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("#", "!", "//")):
+            continue
+        if suffix == ".properties":
+            pattern = r"(?<!\\)\$\{([A-Z][A-Z0-9_]*)(:|\})"
+            for m in re.finditer(pattern, line):
+                refs.append(EnvReference(m[1], path, number, "spring_properties", has_default=m[2] == ":"))
+        elif suffix == ".conf":
+            # HOCON substitutions may also refer to config paths; only simple
+            # uppercase names are plausible environment variable candidates.
+            # Ignore quoted text and trailing line comments rather than treating
+            # example strings as substitutions.
+            for m in re.finditer(r'(?P<sub>\$\{\s*(?P<optional>\??)(?P<key>[A-Z][A-Z0-9_]*)\s*\})|"(?:(?:\\.)|[^"\\])*"|\#[^\n]*|//[^\n]*', line):
+                if m.group("sub"):
+                    refs.append(EnvReference(m.group("key"), path, number, "hocon",
+                                             has_default=bool(m.group("optional"))))
+    return refs
+
+# Rust lifetimes ('a, '_) are not quoted strings. A Rust char token is a
+# single character or an escape, unlike a Ruby/PHP single-quoted string.
+_RUST_TOKENIZER = re.compile(
+    r"""(?P<comment>/\*[\s\S]*?(?:\*/|\Z)|//[^\n]*)|(?P<string>r(?P<hashes>\#*)"[\s\S]*?"(?P=hashes)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])')|(?P<word>[A-Za-z_][A-Za-z0-9_]*)|(?P<punct>->|::|\S)""",
+    re.M,
+)
+
+
+def scan_clap_attributes(text: str, path: str) -> List[EnvReference]:
+    """Detect clap derive literal env attributes; preserve multiline locations.
+
+    Inspect only direct arg/clap attributes, not arbitrary env = expressions.
+    Option fields and normal bool flags do not require an environment value.
+    """
+    tokens = [m for m in _RUST_TOKENIZER.finditer(text) if m.lastgroup != "comment"]
+    values = [m.group(0) for m in tokens]
+    lines = [-1] + [m.start() for m in re.finditer("\n", text)]
+    refs = []
+    n = len(values)
+    for i in range(n - 4):
+        if values[i:i+2] != ["#", "["] or values[i+2] not in ("arg", "clap") or values[i+3] != "(":
+            continue
+        depth, j = 1, i+4
+        pairs = []
+        flags = set()
+        while j < n and depth:
+            v = values[j]
+            if v == "(":
+                depth += 1
+            elif v == ")":
+                depth -= 1
+            elif depth == 1:
+                if v in ("default_value", "default_value_t", "default_values", "default_values_t"):
+                    flags.add("default")
+                if v in ("required", "action"):
+                    flags.add(v)
+                if v == "env" and j+2 < n and values[j+1] == "=":
+                    candidate = values[j+2]
+                    if tokens[j+2].lastgroup == "string" and _KEY.fullmatch(candidate[1:-1]):
+                        pairs.append((candidate[1:-1], j))
+            j += 1
+        if depth or j >= n or values[j] != "]":
+            continue
+        # Further attributes may separate the field from its arg attribute.
+        field = j+1
+        while field+1 < n and values[field:field+2] == ["#", "["]:
+            k, nesting = field+2, 1
+            while k < n and nesting:
+                nesting += (values[k] == "[") - (values[k] == "]")
+                k += 1
+            field = k
+        # Optional visibility modifier, then field: Type.
+        if field < n and values[field] == "pub":
+            field += 1
+            if field < n and values[field] == "(":
+                while field < n and values[field] != ")":
+                    field += 1
+                field += 1
+        type_name = values[field+2] if field+2 < n and values[field+1] == ":" else ""
+        optional = type_name in ("Option", "bool", "Vec") and not (flags & {"required", "action"})
+        for key, pos in pairs:
+            refs.append(EnvReference(key, path, bisect_right(lines, tokens[pos].start()-1),
+                                     "rust", has_default="default" in flags or optional))
+    return refs
