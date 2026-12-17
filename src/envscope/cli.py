@@ -22,7 +22,7 @@ from envscope.diff import diff_env_files, format_diff_json, format_diff_text
 from envscope.dotenv_parser import parse_dotenv_file
 from envscope.formatters import format_json, format_sarif, format_text
 from envscope.models import ContractRule
-from envscope.security import is_sensitive_var_name
+from envscope.security import is_sensitive_var_name, should_redact_value
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -63,12 +63,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip test directories and test files when scanning source code",
     )
 
+    p_check.add_argument("--exclude-ci", action="store_true", help="Skip GitHub Actions workflow files")
+
     # scan command
     p_scan = sub.add_parser("scan", help="List all environment variables referenced in source/config files.")
     p_scan.add_argument("path", nargs="?", default=".", help="Repository root directory (default: .)")
     p_scan.add_argument("--include-builtins", action="store_true", help="Include OS/CI built-in variables")
     p_scan.add_argument("--exclude-tests", action="store_true", help="Skip test directories and test files")
     p_scan.add_argument("--format", choices=("text", "json"), default="text", help="Output format (default: text)")
+
+    p_scan.add_argument("--exclude-ci", action="store_true", help="Skip GitHub Actions workflow files")
 
     # diff command
     p_diff = sub.add_parser("diff", help="Compare two .env files with automatic secret redaction.")
@@ -86,6 +90,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--write", action="store_true", help="Write changes to the template file (dry-run by default)")
     p_sync.add_argument("--exclude-tests", action="store_true", help="Skip test directories and test files")
 
+    p_sync.add_argument("--exclude-ci", action="store_true", help="Skip GitHub Actions workflow files")
+
     # init command
     p_init = sub.add_parser("init", help="Generate starter envscope.toml or .env.example from code.")
     p_init.add_argument("path", nargs="?", default=".", help="Repository root directory (default: .)")
@@ -97,6 +103,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument("--output", "-o", type=Path, default=None, help="Write output to file instead of stdout")
     p_init.add_argument("--exclude-tests", action="store_true", help="Skip test directories and test files")
+
+    p_init.add_argument("--exclude-ci", action="store_true", help="Skip GitHub Actions workflow files")
 
     # codegen command
     p_gen = sub.add_parser("codegen", help="Generate typed Python or TypeScript config stubs.")
@@ -148,6 +156,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 profile=args.profile,
                 include_builtins=args.include_builtins,
                 exclude_tests=args.exclude_tests,
+                exclude_ci=args.exclude_ci,
             )
         except ValueError as exc:
             print(f"Configuration error: {exc}", file=sys.stderr)
@@ -171,6 +180,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             root,
             include_builtins=args.include_builtins,
             exclude_tests=args.exclude_tests,
+            exclude_ci=args.exclude_ci,
         )
         unique_names = sorted({r.name for r in refs})
         if args.format == "json":
@@ -201,7 +211,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "sync":
-        refs, _, _ = scan_repository(root, exclude_tests=args.exclude_tests)
+        refs, _, _ = scan_repository(root, exclude_tests=args.exclude_tests, exclude_ci=args.exclude_ci)
         target = args.template
         if target is None:
             for cand in DEFAULT_TEMPLATE_CANDIDATES:
@@ -230,9 +240,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         addition_lines = ["", "# Added by envscope sync"]
         for name in sorted(by_name):
             ref = by_name[name]
-            if is_sensitive_var_name(name):
+            if is_sensitive_var_name(name) or (ref.default_value is not None and should_redact_value(name, ref.default_value)):
                 val = f"your_{name.lower()}_here"
-            elif ref.default_value is not None:
+            elif ref.default_value is not None and "\n" not in ref.default_value and "\r" not in ref.default_value:
                 val = ref.default_value
             else:
                 val = ""
@@ -249,7 +259,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "init":
-        refs, _, _ = scan_repository(root, exclude_tests=args.exclude_tests)
+        refs, _, _ = scan_repository(root, exclude_tests=args.exclude_tests, exclude_ci=args.exclude_ci)
         content = (
             generate_contract_toml(refs)
             if args.target == "contract"
