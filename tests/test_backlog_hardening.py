@@ -260,9 +260,6 @@ class TestBacklogHardening(unittest.TestCase):
         self.assertEqual(refs, {"PROD_MJS_VAR"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def test_sec002_placeholder_and_secret_file_path(self) -> None:
         """ENV-046 & ENV-058: Skip *_FILE paths and change-me-* placeholders in SEC002."""
         from envscope.dotenv_parser import parse_dotenv_text
@@ -316,10 +313,10 @@ if __name__ == "__main__":
             (r / "go_build.sh").write_text('echo "${CGO_ENABLED}" "${ERL_AFLAGS}" "${GOTOOLCHAIN}"\n', encoding="utf-8")
 
             res = run_audit(r, exclude_tests=True, exclude_ci=True)
-            self.assertIn("APP_SECRET", res.declared_vars)
-            self.assertIn("APP_SECRET", res.code_vars)
+            self.assertIn("APP_SECRET", res.unique_declared_vars())
+            self.assertIn("APP_SECRET", res.unique_code_vars())
             for excluded in ("GITHUB_OUTPUT", "CI_ONLY_VAR", "RUBY_TEST_ONLY", "EX_TEST_ONLY", "RAILS_ENV", "CGO_ENABLED", "ERL_AFLAGS", "GOTOOLCHAIN"):
-                self.assertNotIn(excluded, res.code_vars)
+                self.assertNotIn(excluded, res.unique_code_vars())
 
     def test_k8s_bound_env_and_js_param_alias_next_runtime(self) -> None:
         """ENV-056 & ENV-059: K8s value/valueFrom has_default=True; JS env=process.env alias & NEXT_RUNTIME builtin."""
@@ -349,3 +346,7 @@ if __name__ == "__main__":
             self.assertIn("EMAIL_PROVIDER", by_name)
             self.assertIn("APP_URL", by_name)
             self.assertNotIn("NEXT_RUNTIME", by_name)
+
+
+if __name__ == "__main__":
+    unittest.main()
