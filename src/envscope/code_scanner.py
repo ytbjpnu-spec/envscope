@@ -66,22 +66,39 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "DEBIAN_FRONTEND",
     "VIRTUAL_ENV",
     "TZ",
+    "NEXT_PHASE", "NEXT_TELEMETRY_DISABLED", "NODE_OPTIONS",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "COMP_CWORD", "COMP_WORDS", "COMP_LINE", "COMP_POINT",
+    "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_EVENT_PATH",
+    "ERL_AFLAGS", "CGO_ENABLED", "GOTOOLCHAIN",
+    "NEXT_RUNTIME",
+    "BUNDLE_GEMFILE", "BUNDLE_PATH", "BUNDLE_WITHOUT", "BUNDLE_DEPLOYMENT",
+    "BUNDLE_FORCE_RUBY_PLATFORM", "RAILS_ENV", "CODESPACES", "TEST_ENV_NUMBER",
 }
 
-TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs"}
+TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e"}
 
 
 def is_test_path(rel_path: Path) -> bool:
     """Return True if a repository-relative file path belongs to a test suite."""
     parts_lower = {p.lower() for p in rel_path.parts[:-1]}
-    if parts_lower & TEST_DIR_NAMES:
+    if parts_lower & TEST_DIR_NAMES or any(p.endswith("-tests") for p in parts_lower):
         return True
     name = rel_path.name.lower()
+    if ((name.startswith("playwright") and ".config." in name)
+            or ("compose" in name and re.search(r"[._-]test[s]?\.ya?ml$", name))
+            or (name.startswith("test-") and rel_path.parent.name.lower() == "scripts")
+            or name.endswith(("_test.sh", "_test.bash", "_test.zsh", "_spec.rb"))):
+        return True
     if name.startswith("test_") and name.endswith(".py"):
         return True
-    if name.endswith(("_test.py", "_test.go", ".test.js", ".test.ts", ".test.jsx", ".test.tsx")):
+    if name.endswith(("_test.py", "_test.go", ".test.js", ".test.ts", ".test.jsx", ".test.tsx", ".test.mjs", ".test.cjs")):
         return True
-    if name.endswith((".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx")):
+    if name.endswith((".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx", ".spec.mjs", ".spec.cjs")):
+        return True
+    lower_parts = tuple(p.lower() for p in rel_path.parts)
+    if lower_parts[-2:] == ("config", "test.exs") or lower_parts[-3:] == ("config", "environments", "test.rb"):
         return True
     return False
 
@@ -118,10 +135,9 @@ RUST_PATTERNS = [
 ]
 
 # Shell / Dockerfile / Compose / GitHub Actions / Kubernetes patterns
-SHELL_VAR_PATTERN = re.compile(r"\$\{([A-Z][A-Z0-9_]{1,})(?:[:?+-][^}]*)?\}")
+SHELL_VAR_PATTERN = re.compile(r"\$\{([A-Z][A-Z0-9_]{1,})(?:[:?+=-][^}]*)?\}")
 GHA_ENV_PATTERN = re.compile(r"\$\{\{\s*(?:env|secrets|vars)\.([A-Z][A-Z0-9_]{1,})\s*\}\}")
-DOCKER_ENV_PATTERN = re.compile(r"^\s*(?:ENV|ARG)\s+([A-Z][A-Z0-9_]{1,})(?:=|\s|$)")
-COMPOSE_VAR_PATTERN = re.compile(r"\$\{([A-Z][A-Z0-9_]{1,})(?:[:?+-][^}]*)?\}")
+COMPOSE_VAR_PATTERN = re.compile(r"\$\{([A-Z][A-Z0-9_]{1,})(?:[:?+=-][^}]*)?\}")
 K8S_ENV_NAME_PATTERN = re.compile(r"^\s*-\s*name:\s*['\"]?([A-Z][A-Z0-9_]{1,})['\"]?\s*$")
 
 # Django-environ / environs method names
@@ -193,6 +209,96 @@ def _extract_pydantic_env_prefix(class_node: ast.ClassDef) -> str:
     return ""
 
 
+def _is_os_environ_expr(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "environ"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "os"
+    ) or (isinstance(node, ast.Name) and node.id == "environ")
+
+
+def _extract_dict_str_values(node: ast.Dict) -> Tuple[Dict[str, str], List[str]]:
+    mapping: Dict[str, str] = {}
+    values: List[str] = []
+    for k, v in zip(node.keys, node.values):
+        v_str = _extract_str_constant(v)
+        if v_str is None:
+            continue
+        if v_str not in values:
+            values.append(v_str)
+        if k is not None:
+            k_str = _extract_str_constant(k)
+            if k_str is not None:
+                mapping[k_str] = v_str
+    return mapping, values
+
+
+def _resolve_key_expr(
+    expr: ast.AST,
+    const_strings: Dict[str, str],
+    const_dicts: Dict[str, Tuple[Dict[str, str], List[str]]],
+    local_key_sets: Dict[str, List[str]],
+) -> List[str]:
+    direct = _extract_str_constant(expr)
+    if direct is not None:
+        return [direct]
+    if isinstance(expr, ast.Name):
+        if expr.id in local_key_sets:
+            return local_key_sets[expr.id]
+        if expr.id in const_strings:
+            return [const_strings[expr.id]]
+        return []
+    # DICT_NAME.get(k[, default])
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "get"
+        and isinstance(expr.func.value, ast.Name)
+        and expr.func.value.id in const_dicts
+        and expr.args
+    ):
+        mapping, all_vals = const_dicts[expr.func.value.id]
+        lit_k = _extract_str_constant(expr.args[0])
+        if lit_k is not None:
+            return [mapping[lit_k]] if lit_k in mapping else []
+        return list(all_vals)
+    # DICT_NAME[k]
+    if (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id in const_dicts
+    ):
+        mapping, all_vals = const_dicts[expr.value.id]
+        lit_k = _extract_str_constant(expr.slice)
+        if lit_k is not None:
+            return [mapping[lit_k]] if lit_k in mapping else []
+        return list(all_vals)
+    return []
+
+
+def _is_optional_python_context(node: ast.AST, parent_map: Dict[ast.AST, ast.AST]) -> bool:
+    """Return True when os.getenv / os.environ.get is used in a presence guard or `or` fallback."""
+    cur = node
+    while cur in parent_map:
+        parent = parent_map[cur]
+        if isinstance(parent, (ast.If, ast.IfExp)):
+            return cur is parent.test
+        if isinstance(parent, ast.BoolOp):
+            if isinstance(parent.op, ast.Or) and parent.values and cur is not parent.values[-1]:
+                return True
+            cur = parent
+            continue
+        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+            cur = parent
+            continue
+        if isinstance(parent, ast.Compare):
+            cur = parent
+            continue
+        break
+    return False
+
+
 def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
     """Extract environment variable references from Python source using AST."""
     refs: List[EnvReference] = []
@@ -200,6 +306,111 @@ def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
         tree = ast.parse(text, filename=file_path)
     except SyntaxError:
         return refs
+
+    parent_map: Dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[child] = parent
+
+    # Module-level string constants and string-valued dicts (ENV-043)
+    const_strings: Dict[str, str] = {}
+    const_dicts: Dict[str, Tuple[Dict[str, str], List[str]]] = {}
+    for stmt in tree.body:
+        target_name: str | None = None
+        value_node: ast.AST | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target_name = stmt.targets[0].id
+            value_node = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            target_name = stmt.target.id
+            value_node = stmt.value
+        if target_name and value_node is not None:
+            s_val = _extract_str_constant(value_node)
+            if s_val is not None:
+                const_strings[target_name] = s_val
+            elif isinstance(value_node, ast.Dict):
+                mapping, all_vals = _extract_dict_str_values(value_node)
+                if all_vals:
+                    const_dicts[target_name] = (mapping, all_vals)
+
+    # Function-scoped os.environ default parameter aliases & local dict-lookup bindings (ENV-043)
+    func_env_aliases: Dict[ast.AST, Set[str]] = {}
+    scope_local_keys: Dict[ast.AST, Dict[str, List[str]]] = {tree: {}}
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            aliases: Set[str] = set()
+            pos_args = list(fn.args.posonlyargs) + list(fn.args.args)
+            defaults = fn.args.defaults
+            if defaults:
+                for arg_node, default_node in zip(pos_args[-len(defaults):], defaults):
+                    if _is_os_environ_expr(default_node):
+                        aliases.add(arg_node.arg)
+            for arg_node, default_node in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+                if default_node is not None and _is_os_environ_expr(default_node):
+                    aliases.add(arg_node.arg)
+            if aliases:
+                func_env_aliases[fn] = aliases
+            local_map: Dict[str, List[str]] = {}
+            for inner in ast.walk(fn):
+                if isinstance(inner, ast.Assign) and len(inner.targets) == 1 and isinstance(inner.targets[0], ast.Name):
+                    resolved = _resolve_key_expr(inner.value, const_strings, const_dicts, {})
+                    if resolved:
+                        local_map[inner.targets[0].id] = resolved
+                elif isinstance(inner, ast.AnnAssign) and isinstance(inner.target, ast.Name) and inner.value is not None:
+                    resolved = _resolve_key_expr(inner.value, const_strings, const_dicts, {})
+                    if resolved:
+                        local_map[inner.target.id] = resolved
+            if local_map:
+                scope_local_keys[fn] = local_map
+
+    def _enclosing_aliases(node: ast.AST) -> Set[str]:
+        aliases: Set[str] = set()
+        cur = node
+        while cur in parent_map:
+            cur = parent_map[cur]
+            if cur in func_env_aliases:
+                aliases.update(func_env_aliases[cur])
+        return aliases
+
+    def _enclosing_locals(node: ast.AST) -> Dict[str, List[str]]:
+        merged: Dict[str, List[str]] = {}
+        chain: List[ast.AST] = []
+        cur = node
+        while cur in parent_map:
+            cur = parent_map[cur]
+            if cur in scope_local_keys:
+                chain.append(cur)
+        for scope in reversed(chain):
+            merged.update(scope_local_keys[scope])
+        return merged
+
+    decouple_modules: Set[str] = set()
+    decouple_functions: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "decouple":
+                    decouple_modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "decouple":
+            for alias in node.names:
+                if alias.name == "config":
+                    decouple_functions.add(alias.asname or alias.name)
+    # A rebinding anywhere makes the name ambiguous; prefer missing a reference
+    # to attributing an unrelated function to python-decouple.
+    shadowed = {
+        node.id for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+    shadowed.update(node.arg for node in ast.walk(tree) if isinstance(node, ast.arg))
+    shadowed.update(node.name for node in ast.walk(tree)
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            shadowed.update(a.asname or a.name.split(".")[0] for a in node.names if a.name != "decouple")
+        elif isinstance(node, ast.ImportFrom) and (node.level or node.module != "decouple"):
+            shadowed.update(a.asname or a.name for a in node.names)
+    decouple_modules -= shadowed
+    decouple_functions -= shadowed
 
     for node in ast.walk(tree):
         # 1. Pydantic BaseSettings subclasses
@@ -229,6 +440,7 @@ def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
         # 2. os.getenv / os.environ.get / os.environ.setdefault / os.environ.pop / env.str(...)
         elif isinstance(node, ast.Call):
             func = node.func
+            env_aliases = _enclosing_aliases(node)
             is_getenv = (
                 isinstance(func, ast.Attribute)
                 and func.attr == "getenv"
@@ -239,13 +451,8 @@ def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
                 isinstance(func, ast.Attribute)
                 and func.attr in ("get", "setdefault", "pop")
                 and (
-                    (
-                        isinstance(func.value, ast.Attribute)
-                        and func.value.attr == "environ"
-                        and isinstance(func.value.value, ast.Name)
-                        and func.value.value.id == "os"
-                    )
-                    or (isinstance(func.value, ast.Name) and func.value.id == "environ")
+                    _is_os_environ_expr(func.value)
+                    or (isinstance(func.value, ast.Name) and func.value.id in env_aliases)
                 )
             )
             is_env_helper = (
@@ -254,12 +461,24 @@ def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
                 and isinstance(func.value, ast.Name)
                 and func.value.id == "env"
             )
-            if (is_getenv or is_environ_method or is_env_helper) and node.args:
-                key = _extract_str_constant(node.args[0])
-                if key:
+            is_decouple = (
+                isinstance(func, ast.Name) and func.id in decouple_functions
+                or isinstance(func, ast.Attribute) and func.attr == "config"
+                and isinstance(func.value, ast.Name) and func.value.id in decouple_modules
+            )
+            if (is_getenv or is_environ_method or is_env_helper or is_decouple) and node.args:
+                keys = _resolve_key_expr(
+                    node.args[0], const_strings, const_dicts, _enclosing_locals(node)
+                )
+                if keys:
                     has_default = len(node.args) >= 2 or any(
                         kw.arg == "default" for kw in node.keywords
                     )
+                    if not has_default and (
+                        is_getenv
+                        or (is_environ_method and isinstance(func, ast.Attribute) and func.attr == "get")
+                    ):
+                        has_default = _is_optional_python_context(node, parent_map)
                     default_val = None
                     if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
                         default_val = (
@@ -271,44 +490,74 @@ def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
                                 default_val = (
                                     None if kw.value.value is None else str(kw.value.value)
                                 )
-                    refs.append(
-                        EnvReference(
-                            name=key,
-                            file_path=file_path,
-                            line=getattr(node, "lineno", 1),
-                            source_kind="python",
-                            has_default=has_default,
-                            default_value=default_val,
+                    for key in keys:
+                        refs.append(
+                            EnvReference(
+                                name=key,
+                                file_path=file_path,
+                                line=getattr(node, "lineno", 1),
+                                source_kind="python",
+                                has_default=has_default,
+                                default_value=default_val,
+                            )
                         )
-                    )
 
-        # 3. os.environ["KEY"] or environ["KEY"]
+        # 3. os.environ["KEY"] or environ["KEY"] or env_alias["KEY"]
         elif isinstance(node, ast.Subscript):
             val = node.value
-            is_environ_sub = (
-                isinstance(val, ast.Attribute)
-                and val.attr == "environ"
-                and isinstance(val.value, ast.Name)
-                and val.value.id == "os"
-            ) or (isinstance(val, ast.Name) and val.id == "environ")
+            env_aliases = _enclosing_aliases(node)
+            is_environ_sub = _is_os_environ_expr(val) or (
+                isinstance(val, ast.Name) and val.id in env_aliases
+            )
             if is_environ_sub:
-                key = _extract_str_constant(node.slice)
-                if key:
+                keys = _resolve_key_expr(
+                    node.slice, const_strings, const_dicts, _enclosing_locals(node)
+                )
+                guarded_keys: Set[str] = set()
+                cur_node: ast.AST = node
+                while cur_node in parent_map:
+                    par = parent_map[cur_node]
+                    if isinstance(par, ast.If) and cur_node in par.body:
+                        for test_node in ast.walk(par.test):
+                            if isinstance(test_node, ast.Call) and test_node.args:
+                                tf = test_node.func
+                                if isinstance(tf, ast.Attribute) and (
+                                    (tf.attr == "getenv" and isinstance(tf.value, ast.Name) and tf.value.id == "os")
+                                    or (tf.attr == "get" and (_is_os_environ_expr(tf.value) or (isinstance(tf.value, ast.Name) and tf.value.id in env_aliases)))
+                                ):
+                                    guarded_keys.update(_resolve_key_expr(test_node.args[0], const_strings, const_dicts, _enclosing_locals(test_node)))
+                            elif isinstance(test_node, ast.Compare) and len(test_node.ops) == 1 and isinstance(test_node.ops[0], ast.In) and len(test_node.comparators) == 1:
+                                comp = test_node.comparators[0]
+                                if _is_os_environ_expr(comp) or (isinstance(comp, ast.Name) and comp.id in env_aliases):
+                                    guarded_keys.update(_resolve_key_expr(test_node.left, const_strings, const_dicts, _enclosing_locals(test_node)))
+                    cur_node = par
+                for key in keys:
                     refs.append(
                         EnvReference(
                             name=key,
                             file_path=file_path,
                             line=getattr(node, "lineno", 1),
                             source_kind="python",
-                            has_default=False,
+                            has_default=(key in guarded_keys),
                         )
                     )
 
     return refs
 
-
-def _scan_js_ts(text: str, file_path: str, source_kind: str) -> List[EnvReference]:
-    refs = _scan_regex_lines(text, file_path, JS_PATTERNS, source_kind)
+def _scan_js_ts(text: str, file_path: str, source_kind: str, include_builtins: bool = False) -> List[EnvReference]:
+    refs: List[EnvReference] = []
+    vite_builtins = {"DEV", "PROD", "MODE", "BASE_URL", "SSR"}
+    fallback = re.compile(r"""^\s*(?:\?\?|\|\|)\s*(?:["'][^"'\n]*["']|(?:true|false)\b|[-+]?\d+(?:\.\d+)?\b)""")
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("//", "/*", "*")):
+            continue
+        for pat in JS_PATTERNS:
+            for m in pat.finditer(line):
+                name = m.group(1)
+                if not include_builtins and m.group(0).startswith("import.meta.env.") and name in vite_builtins:
+                    continue
+                refs.append(EnvReference(name, file_path, line_no, source_kind,
+                                         has_default=bool(fallback.match(line[m.end():]))))
     for line_no, line in enumerate(text.splitlines(), start=1):
         stripped = line.lstrip()
         if stripped.startswith("//") or stripped.startswith("/*"):
@@ -317,6 +566,8 @@ def _scan_js_ts(text: str, file_path: str, source_kind: str) -> List[EnvReferenc
             body = match.group(1)
             for item_match in JS_DESTRUCTURE_ITEM_PATTERN.finditer(body):
                 name = item_match.group(1)
+                if not include_builtins and "import.meta.env" in match.group(0) and name in vite_builtins:
+                    continue
                 raw_default = item_match.group(2)
                 has_default = raw_default is not None
                 default_val = raw_default.strip().strip("'\"") if raw_default else None
@@ -330,6 +581,25 @@ def _scan_js_ts(text: str, file_path: str, source_kind: str) -> List[EnvReferenc
                         default_value=default_val,
                     )
                 )
+    # Detect injected `env = process.env` parameter aliases (ENV-059)
+    param_aliases = set(re.findall(r"\b([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*process\.env\b", text))
+    if param_aliases:
+        alias_alt = "|".join(re.escape(a) for a in sorted(param_aliases))
+        alias_pats = [
+            re.compile(rf"\b(?:{alias_alt})\.([A-Z][A-Z0-9_]{{1,}})\b"),
+            re.compile(rf"""\b(?:{alias_alt})\[['"]([A-Z][A-Z0-9_]{{1,}})['"]\]"""),
+        ]
+        seen_alias = {(r.name, r.line) for r in refs}
+        for line_no, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith(("//", "/*", "*")):
+                continue
+            for pat in alias_pats:
+                for m in pat.finditer(line):
+                    name = m.group(1)
+                    if (name, line_no) not in seen_alias:
+                        seen_alias.add((name, line_no))
+                        refs.append(EnvReference(name, file_path, line_no, source_kind,
+                                                 has_default=bool(fallback.match(line[m.end():]))))
     return refs
 
 
@@ -341,7 +611,9 @@ def _scan_k8s_yaml(text: str, file_path: str) -> List[EnvReference]:
 
     in_env_block = False
     env_indent = -1
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -356,12 +628,24 @@ def _scan_k8s_yaml(text: str, file_path: str) -> List[EnvReference]:
                 continue
             m = K8S_ENV_NAME_PATTERN.match(line)
             if m:
+                has_bound_value = False
+                for nxt in lines[idx + 1:]:
+                    ns = nxt.strip()
+                    if not ns or ns.startswith("#"):
+                        continue
+                    ni = len(nxt) - len(nxt.lstrip())
+                    if ni <= indent:
+                        break
+                    if ns.startswith(("value:", "valueFrom:")):
+                        has_bound_value = True
+                        break
                 refs.append(
                     EnvReference(
                         name=m.group(1),
                         file_path=file_path,
                         line=line_no,
                         source_kind="kubernetes",
+                        has_default=has_bound_value,
                     )
                 )
     return refs
@@ -389,7 +673,75 @@ def _scan_regex_lines(
     return refs
 
 
-def scan_file(path: Path, rel_root: Path) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
+def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
+    """Recognize brace expansions; suppress only previously assigned local names."""
+    refs: List[EnvReference] = []
+    locals_seen: Set[str] = set()
+    assignment = re.compile(r"^([A-Z][A-Z0-9_]{1,})=(?![=])")
+    # Only suppress an unambiguously assigned top-level prefix. Once control
+    # flow appears, be conservative rather than treating conditional writes
+    # as definitely executed.
+    prefix = True
+    import shlex
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        # Evaluate RHS before recording a simple assignment (self-reference is
+        # an external input, e.g. SOURCE=${SOURCE:-/tmp}).
+        for m in SHELL_VAR_PATTERN.finditer(line):
+            name = m.group(1)
+            if name in locals_seen:
+                continue
+            has_default = m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "="))
+            refs.append(EnvReference(name, file_path, line_no, "shell", has_default=has_default))
+        if re.match(r"^\s*(?:if|for|while|until|case|function|unset)\b|^\s*\w+\s*\(\s*\)", line):
+            prefix = False
+            if re.match(r"^\s*unset\b", line):
+                locals_seen.clear()
+        m = assignment.match(line)
+        if m and prefix and not line.rstrip().endswith("\\"):
+            try:
+                parts = shlex.split(line, comments=True)
+                if len(parts) == 1:
+                    locals_seen.add(m.group(1))
+            except ValueError:
+                pass
+    return refs
+
+
+def _scan_docker(text: str, file_path: str) -> List[EnvReference]:
+    """Only runtime ENV is part of the contract, never build-only ARG."""
+    import shlex
+    refs: List[EnvReference] = []
+    logical = ""
+    start = 1
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if not logical:
+            start = line_no
+        logical += line.rstrip().removesuffix("\\") + " "
+        if line.rstrip().endswith("\\"):
+            continue
+        m = re.match(r"^\s*ENV\s+(.+)", logical, re.I)
+        logical = ""
+        if not m:
+            continue
+        try:
+            parts = shlex.split(m.group(1))
+        except ValueError:
+            continue
+        if parts and "=" not in parts[0]:
+            # Legacy ENV key value form.
+            parts = [parts[0] + "="] if len(parts) > 1 else []
+        for part in parts:
+            key, sep, _ = part.partition("=")
+            if sep and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                refs.append(EnvReference(key, file_path, start, "docker", has_default=True))
+    return refs
+
+
+def scan_file(path: Path, rel_root: Path, include_builtins: bool = False) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
     """Scan a single source or config file and return (references, inline_ignores)."""
     rel_path = str(path.relative_to(rel_root))
     name_lower = path.name.lower()
@@ -405,26 +757,40 @@ def scan_file(path: Path, rel_root: Path) -> Tuple[List[EnvReference], Dict[int,
     if suffix == ".py":
         return scan_python_source(text, rel_path), ignores
     if suffix in (".js", ".jsx", ".mjs", ".cjs"):
-        return _scan_js_ts(text, rel_path, "javascript"), ignores
+        return _scan_js_ts(text, rel_path, "javascript", include_builtins), ignores
     if suffix in (".ts", ".tsx", ".mts", ".cts"):
-        return _scan_js_ts(text, rel_path, "typescript"), ignores
+        return _scan_js_ts(text, rel_path, "typescript", include_builtins), ignores
+    if suffix in (".rb", ".rake", ".php", ".ex", ".exs", ".kt", ".kts", ".java", ".erb", ".properties", ".conf"):
+        from envscope.literal_scanner import scan_literal_source
+        return scan_literal_source(text, rel_path, suffix), ignores
     if suffix == ".go":
         return _scan_regex_lines(text, rel_path, GO_PATTERNS, "go"), ignores
     if suffix == ".rs":
-        return _scan_regex_lines(text, rel_path, RUST_PATTERNS, "rust"), ignores
+        from envscope.literal_scanner import scan_clap_attributes
+        return _scan_regex_lines(text, rel_path, RUST_PATTERNS, "rust") + scan_clap_attributes(text, rel_path), ignores
     if suffix in (".sh", ".bash", ".zsh"):
-        return _scan_regex_lines(text, rel_path, [SHELL_VAR_PATTERN], "shell"), ignores
+        return _scan_shell(text, rel_path), ignores
     if name_lower == "dockerfile" or name_lower.startswith("dockerfile."):
-        return _scan_regex_lines(text, rel_path, [DOCKER_ENV_PATTERN], "docker"), ignores
+        return _scan_docker(text, rel_path), ignores
     if suffix in (".yml", ".yaml"):
         norm = rel_path.replace("\\", "/")
         if norm.startswith(".github/workflows/"):
             return _scan_regex_lines(text, rel_path, [GHA_ENV_PATTERN], "github_actions"), ignores
         if "compose" in name_lower:
-            return _scan_regex_lines(text, rel_path, [COMPOSE_VAR_PATTERN], "docker"), ignores
+            refs = []
+            for line_no, line in enumerate(text.splitlines(), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                for match in COMPOSE_VAR_PATTERN.finditer(line):
+                    if match.start() and line[match.start()-1] == "$":
+                        continue
+                    key = match.group(1)
+                    default = match.group(0)[2+len(key):].startswith((":-", "-"))
+                    refs.append(EnvReference(key, rel_path, line_no, "docker", has_default=default))
+            return refs, ignores
         k8s_refs = _scan_k8s_yaml(text, rel_path)
-        if k8s_refs:
-            return k8s_refs, ignores
+        from envscope.literal_scanner import scan_literal_source
+        return k8s_refs + scan_literal_source(text, rel_path, ".erb"), ignores
 
     return [], ignores
 
@@ -434,6 +800,8 @@ def scan_repository(
     ignore_dirs: Set[str] | None = None,
     include_builtins: bool = False,
     exclude_tests: bool = False,
+    exclude_ci: bool = False,
+    declared_vars: Set[str] | None = None,
 ) -> Tuple[List[EnvReference], int, Dict[str, Dict[int, Set[str]]]]:
     """Walk a repository and return (references, scanned_file_count, ignores_by_file)."""
     excluded = set(DEFAULT_IGNORE_DIRS)
@@ -450,6 +818,12 @@ def scan_repository(
             file_path = Path(dirpath) / filename
             suffix = file_path.suffix.lower()
             name_lower = filename.lower()
+            relative = file_path.relative_to(root)
+            if exclude_ci and relative.parts[:2] in ((".github", "workflows"), (".github", "scripts")):
+                continue
+            # Do not follow a source symlink outside the repository.
+            if file_path.is_symlink():
+                continue
             is_supported = (
                 suffix
                 in (
@@ -469,6 +843,7 @@ def scan_repository(
                     ".zsh",
                     ".yml",
                     ".yaml",
+                    ".rb", ".rake", ".php", ".ex", ".exs", ".kt", ".kts", ".java", ".erb", ".properties", ".conf",
                 )
                 or name_lower == "dockerfile"
                 or name_lower.startswith("dockerfile.")
@@ -477,13 +852,13 @@ def scan_repository(
                 continue
             if exclude_tests and is_test_path(file_path.relative_to(root)):
                 continue
-            refs, file_ignores = scan_file(file_path, root)
+            refs, file_ignores = scan_file(file_path, root, include_builtins=include_builtins)
             scanned_count += 1
             if file_ignores:
                 rel_path = str(file_path.relative_to(root))
                 ignores_by_file[rel_path] = file_ignores
             if not include_builtins:
-                refs = [r for r in refs if r.name not in IGNORED_BUILTIN_VARS]
+                refs = [r for r in refs if r.name not in IGNORED_BUILTIN_VARS or r.name in (declared_vars or ())]
             all_refs.extend(refs)
 
     return all_refs, scanned_count, ignores_by_file
