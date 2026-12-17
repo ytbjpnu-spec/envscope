@@ -1,6 +1,6 @@
 # PROJECT_STATE.md
 
-- **Last Updated**: 2026-12-14 06:22 KST
+- **Last Updated**: 2026-12-15
 - **Project Name**: `envscope`
 - **Current Version**: `0.2.0`
 - **License**: MIT
@@ -24,3 +24,13 @@
 2. Add Helm `values.yaml`, monorepo nested `.env.example`, and `envscope.toml` schema validation improvements (multiline `.env` values completed).
 3. Publish `envscope` GitHub Action to GitHub Marketplace and monitor PyPI downloads.
 4. Identify genuine upstream open-source bug/test/doc contribution opportunities (staged for maintainer review before any external PR).
+
+## Current working-tree improvements (unreleased)
+- Literal environment reads in Ruby/Rails ERB, PHP/Laravel, Elixir, Java/Kotlin, Spring properties, HOCON, Rust Clap and python-decouple.
+- Broader test-path filtering, optional GitHub Actions exclusion, Docker ARG/ENV distinction, common JS/TS fallbacks, framework and proxy built-ins, and conservative shell assignment handling.
+- Relative and external explicit template/env paths, declared built-in handling, and defensive redaction of generated defaults.
+- Prefix-style template auto-discovery (`.sample.env`, `.example.env`, `.template.env`) and commented optional template declarations (`# KEY=value` in `.env.example`, isolated from live `.env`).
+- Python AST resolution for module string constants, string-valued dict mappings, `Mapping = os.environ` default parameters, and optional presence guards / `or` fallbacks.
+- Multi-language precision improvements: PHP 1-arg `env()` & `??`/`?:` fallbacks, Rails `.presence`/`.present?`/`.blank?` defaults, Ruby & Elixir `#{...}` string interpolation scanning, Elixir `|| raise` required classification, Kotlin/Java MicroProfile `@ConfigProperty`/`@ConfigMapping` extraction, and `.test.mjs`/`.spec.mjs`/`.test.cjs`/`.spec.cjs` test exclusions.
+- Placeholder & secret-file hygiene (`SEC002` skips `*_FILE` secret file paths and `change-me-*` placeholders), Python guarded `os.environ["KEY"]` subscript detection, `.github/scripts` CI exclusion, direnv `.envrc.example` auto-discovery, `.rake` scanning, Rails/Elixir test-config exclusions (`config/environments/test.rb`, `config/test.exs`), Kubernetes `value`/`valueFrom` bound-env handling, JS/TS `env = process.env` parameter alias scanning, and expanded GitHub Actions / Erlang / Go / Next.js / Bundler built-ins.
+- 49 local unit tests; no claim of CI success for these unreleased local commits.

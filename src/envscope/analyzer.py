@@ -11,7 +11,7 @@ from envscope.dotenv_parser import parse_dotenv_file
 from envscope.models import AuditReport, ContractRule, EnvEntry, Finding
 from envscope.security import audit_template_secrets
 
-DEFAULT_TEMPLATE_CANDIDATES = (".env.example", ".env.template", ".env.sample")
+DEFAULT_TEMPLATE_CANDIDATES = (".env.example", ".env.template", ".env.sample", ".sample.env", ".example.env", ".template.env", ".envrc.example")
 DEFAULT_CONTRACT_NAME = "envscope.toml"
 
 
@@ -46,6 +46,7 @@ def run_audit(
     ignore_vars: Optional[Set[str]] = None,
     include_builtins: bool = False,
     exclude_tests: bool = False,
+    exclude_ci: bool = False,
 ) -> AuditReport:
     """Run a full cross-source environment variable audit on a repository."""
     root = root.resolve()
@@ -55,6 +56,8 @@ def run_audit(
     effective_contract = contract_path or (
         root / DEFAULT_CONTRACT_NAME if (root / DEFAULT_CONTRACT_NAME).is_file() else None
     )
+    if effective_contract:
+        effective_contract = effective_contract.resolve()
     rules: Dict[str, ContractRule] = {}
     ignored_vars_set: Set[str] = set(ignore_vars or ())
     extra_ignore_dirs: Set[str] = set(ignore_dirs or ())
@@ -69,10 +72,22 @@ def run_audit(
             extra_ignore_dirs.update(str(d) for d in cfg_ignore_dirs)
         if settings.get("exclude_tests") is True:
             exclude_tests = True
+        if settings.get("exclude_ci") is True:
+            exclude_ci = True
     elif profile:
         raise ValueError(
             f"Profile '{profile}' was requested, but no envscope.toml contract was found."
         )
+
+    # Resolve explicit paths relative to the caller, not the repository root.
+    effective_template = template_path.resolve() if template_path else _find_first_existing(root, DEFAULT_TEMPLATE_CANDIDATES)
+    template_entries: List[EnvEntry] = []
+    parse_findings: List[Finding] = []
+    if effective_template:
+        if not effective_template.is_file():
+            raise ValueError("Specified template file does not exist.")
+        template_entries, parse_findings = parse_dotenv_file(effective_template, rel_root=root, include_commented_templates=True)
+    declared_names: Set[str] = {e.name for e in template_entries} | set(rules.keys())
 
     # 2. Scan repository source & infra files
     code_refs, scanned_files, ignores_by_file = scan_repository(
@@ -80,6 +95,8 @@ def run_audit(
         ignore_dirs=extra_ignore_dirs,
         include_builtins=include_builtins,
         exclude_tests=exclude_tests,
+        exclude_ci=exclude_ci,
+        declared_vars=declared_names,
     )
     code_refs = [r for r in code_refs if r.name not in ignored_vars_set]
     report.code_references = code_refs
@@ -88,8 +105,6 @@ def run_audit(
     raw_findings: List[Finding] = []
 
     # 3. Parse template file (.env.example / .env.template / .env.sample)
-    effective_template = template_path or _find_first_existing(root, DEFAULT_TEMPLATE_CANDIDATES)
-    template_entries: List[EnvEntry] = []
     if effective_template and effective_template.is_file():
         tmpl_rel = (
             str(effective_template.relative_to(root))
@@ -101,13 +116,11 @@ def run_audit(
         if tmpl_ignores:
             ignores_by_file[tmpl_rel] = tmpl_ignores
 
-        template_entries, parse_findings = parse_dotenv_file(effective_template, rel_root=root)
         report.declared_entries = template_entries
         raw_findings.extend(parse_findings)
         raw_findings.extend(audit_template_secrets(template_entries, rules))
 
     # 4. Cross-source drift checks (Code <-> Template / Contract)
-    declared_names: Set[str] = {e.name for e in template_entries} | set(rules.keys())
     code_var_map: Dict[str, List] = {}
     for ref in code_refs:
         code_var_map.setdefault(ref.name, []).append(ref)
@@ -135,7 +148,7 @@ def run_audit(
                 )
 
         for entry in template_entries:
-            if entry.name in ignored_vars_set:
+            if entry.name in ignored_vars_set or entry.is_commented:
                 continue
             if entry.name not in code_var_map:
                 raw_findings.append(
@@ -154,7 +167,9 @@ def run_audit(
                 )
 
     # 5. Validate live .env file if provided
-    effective_env = env_path
+    effective_env = env_path.resolve() if env_path else None
+    if effective_env and not effective_env.is_file():
+        raise ValueError("Specified environment file does not exist.")
     if effective_env and effective_env.is_file():
         env_rel = (
             str(effective_env.relative_to(root))
@@ -176,6 +191,8 @@ def run_audit(
         elif template_entries:
             env_names = {e.name for e in env_entries}
             for tmpl_entry in template_entries:
+                if tmpl_entry.is_commented:
+                    continue
                 if tmpl_entry.name not in env_names:
                     raw_findings.append(
                         Finding(

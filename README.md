@@ -2,7 +2,7 @@
 
 **Zero-dependency cross-language environment variable contract, code-to-config drift auditor, safe `.env` differ, and typed stub generator.**
 
-`envscope` statically scans your codebase and infrastructure files—Python (AST, including `os.environ`, `os.getenv`, `django-environ`/`environs`, and Pydantic `BaseSettings`), JavaScript/TypeScript (including `process.env` destructuring, `import.meta.env`, Deno, Bun), Go (`os.Getenv`, `viper`), Rust, Shell, Dockerfile, Docker Compose, Kubernetes YAML, and GitHub Actions—and audits every referenced variable against `.env.example`, `.env`, and an optional `envscope.toml` contract.
+`envscope` statically scans your codebase and infrastructure files—Python (AST, including `os.environ`, `os.getenv`, `django-environ`/`environs`, and Pydantic `BaseSettings`, python-decouple literals), JavaScript/TypeScript (including `process.env` destructuring, `import.meta.env`, Deno, Bun), Go (`os.Getenv`, `viper`), Rust (including Clap literal attributes), Ruby/Rails ERB, PHP/Laravel, Elixir, Java/Kotlin, Spring properties, HOCON, Shell, Dockerfile, Docker Compose, Kubernetes YAML, and GitHub Actions—and audits every referenced variable against `.env.example`, `.env`, and an optional `envscope.toml` contract.
 
 ## Why envscope?
 
@@ -144,3 +144,9 @@ EXTERNAL_HOOK_URL=https://hooks.example.com  # envscope: ignore DRF002
 ## License
 
 MIT License. See [LICENSE](LICENSE).
+
+### Scan scope and limitations
+
+Use `--exclude-tests` to omit conventional test paths (including Playwright, test Compose files and shell test scripts), and `--exclude-ci` to omit GitHub Actions workflow files from `scan`, `check`, `sync` or `init`. The latter is also available as `exclude_ci = true` in contract settings for `check`. Dockerfile runtime ENV declarations are scanned; build-only ARG declarations are not part of the runtime contract. Explicitly declared OS/framework variables remain visible in `check`.
+
+New language readers recognize literal keys and common default/optional forms, not arbitrary dynamic expressions or full program data flow. HOCON uppercase substitutions are candidates rather than proof of external environment reads; shell assignment handling is conservative and is not full shell interpretation.

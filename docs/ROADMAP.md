@@ -17,7 +17,7 @@
 
 ## Phase 3: Real-World Hardening & Distribution (v0.3.0) — IN PROGRESS
 - [ ] Run `envscope` on real popular OSS repos to audit and fix edge cases (multiline `.env`, Helm `values.yaml`, monorepo nested `.env.example`)
-- [ ] Expand test suite to 30+ unit & integration tests
+- [x] Expand test suite to 30+ unit & integration tests (45 local tests)
 - [x] Publish `envscope-cli` to PyPI via Trusted Publishing (OIDC) and create GitHub Release `v0.2.0` with wheel/sdist
 - [ ] Publish GitHub Action to GitHub Marketplace
 - [ ] Prepare genuine upstream OSS contribution PR candidates for maintainer review
@@ -26,3 +26,10 @@
 - [ ] Track real-world adoption signals (issues, PRs, downstream integrations, PyPI usage)
 - [ ] Respond to community feedback and ship regular, high-value releases
 - [ ] Publish guides and CI/pre-commit recipes for Python, TypeScript, Go, and Docker teams
+
+### Literal-reader hardening
+- [x] Add literal readers for Ruby/PHP/Elixir/JVM and config formats, decouple and Clap.
+- [x] Improve conventional test and CI exclusion, Docker ARG distinction, explicit path handling.
+- [x] Add prefix-style template auto-discovery, commented template declarations, Python constant/dict/param/guard resolution, Ruby/Elixir string interpolation, PHP/Rails/Elixir default classification, MicroProfile JVM annotations, and ESM/CJS test exclusions.
+- [x] Add `SEC002` `*_FILE`/`change-me-*` hygiene, Python guarded subscript handling, `.github/scripts` CI exclusion, `.envrc.example` & `.rake` support, K8s `value`/`valueFrom` bound-env classification, JS/TS `env = process.env` parameter aliases, and expanded runtime/CI built-ins.
+- [ ] Extend semantic extraction for wrappers, Zod/NestJS, Go envconfig/Viper, advanced shell flows and scoped monorepo/Helm contracts.

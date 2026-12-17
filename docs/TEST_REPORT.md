@@ -20,3 +20,20 @@
 - **Real-World Benchmark Smoke Check**:
   - `pallets/flask`: `scan --exclude-tests` reduced detected variables from 11 (7 test/runtime noise) to 4 true runtime variables.
   - `fastapi/full-stack-fastapi-template`: `scan --exclude-tests --format json` reduced detected variables from 31 to 27 genuine application/deployment variables and emitted valid JSON.
+
+## 2026-12-15 — Literal reader and audit regression suite
+- Local `PYTHONPATH=src python3 -m unittest discover -s tests -v`: 36/36 passed, including the previous 20 tests and 16 new regression cases.
+- CLI smoke: version, strict check with explicit relative template/live files, JSON scan, key-only diff all passed.
+- Independently extracted key sets, with built-ins included for comparison: ayjed/SitePulse 144/144 literal PHP config keys; svenstaro/miniserve 50/50 literal Clap attributes; FuzzyGrim/Yamtrack 56/56 literal decouple calls; SUSE/rmt 20/20 direct non-test Ruby/ERB keys in sampled Ruby/YAML paths. Source scans only; no external application runtime tests.
+- No network calls are needed by scanner tests. CI has not run on these local changes.
+
+## 2026-12-16 — Multi-language precision & template parsing regression suite
+- Local `PYTHONPATH=src python3 -m unittest discover -s tests -v`: 45/45 passed (36 existing + 9 new test methods in `tests/test_backlog_hardening.py`).
+- CLI smoke (`--version`, `scan --exclude-tests --format json`, `check --exclude-tests --env .env --strict`, `diff`, `sync`): all passed (exit code 0).
+- No network calls are needed by scanner tests. CI has not run on these unreleased local commits.
+
+## 2026-12-17 — Security hygiene, CI/test filtering & multi-language regression suite
+- Local `PYTHONPATH=src python3 -m unittest discover -s tests -v`: 49/49 passed (45 existing + 4 new test methods in `tests/test_backlog_hardening.py` covering `ENV-046`, `ENV-050`, `ENV-053`, `ENV-054`, `ENV-055`, `ENV-056`, `ENV-058`, `ENV-059`).
+- CLI smoke (`--version`, `scan --exclude-tests --format json`): all passed (exit code 0).
+- No network calls are needed by scanner tests. CI has not run on these unreleased local commits.
+
