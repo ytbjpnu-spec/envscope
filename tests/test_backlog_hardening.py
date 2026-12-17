@@ -1,0 +1,351 @@
+"""Regression tests for multi-language scanner precision, template parsing, and test exclusions."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from envscope.analyzer import run_audit
+from envscope.code_scanner import scan_python_source, scan_repository
+from envscope.dotenv_parser import parse_dotenv_text
+
+
+class TestBacklogHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def put(self, rel_path: str, content: str) -> Path:
+        p = self.root / rel_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_prefix_style_template_autodiscovery(self) -> None:
+        """ENV-012: Auto-discover prefix-style .sample.env, .example.env, .template.env."""
+        for tmpl_name in (".sample.env", ".example.env", ".template.env"):
+            with tempfile.TemporaryDirectory() as td:
+                r = Path(td)
+                (r / tmpl_name).write_text("APP_MODE=prod\n", encoding="utf-8")
+                (r / "app.py").write_text('import os\nmode = os.environ["APP_MODE"]\n', encoding="utf-8")
+                report = run_audit(r)
+                self.assertEqual([e.name for e in report.declared_entries], ["APP_MODE"], tmpl_name)
+                self.assertEqual(report.error_count, 0, tmpl_name)
+                self.assertEqual(report.warning_count, 0, tmpl_name)
+
+    def test_commented_template_declarations_and_live_env_isolation(self) -> None:
+        """ENV-042: Commented # KEY=value in .env.example count as declared without DRF002/DRF003."""
+        self.put(
+            ".env.example",
+            "# Documentation header\n"
+            "# e.g. not a var = value\n"
+            "ACTIVE_KEY=1\n"
+            "# SYNTH_PORT=8080\n"
+            "# SYNTH_SECRET=\n"
+            "# UNUSED_OPTIONAL=foo\n",
+        )
+        self.put(".env", "ACTIVE_KEY=1\n# LIVE_COMMENTED=ignored\n")
+        self.put(
+            "app.py",
+            "import os\n"
+            'a = os.environ["ACTIVE_KEY"]\n'
+            'p = os.environ.get("SYNTH_PORT")\n'
+            's = os.environ.get("SYNTH_SECRET")\n',
+        )
+        report = run_audit(self.root, env_path=self.root / ".env")
+        declared = {e.name for e in report.declared_entries}
+        self.assertEqual(declared, {"ACTIVE_KEY", "SYNTH_PORT", "SYNTH_SECRET", "UNUSED_OPTIONAL"})
+        # No DRF001 for SYNTH_PORT/SYNTH_SECRET, no DRF002 for UNUSED_OPTIONAL, no DRF003 in live .env
+        self.assertEqual(report.findings, [])
+
+        # Live .env parser default does NOT include commented entries
+        live_entries, _ = parse_dotenv_text("A=1\n# B=2\n", ".env")
+        self.assertEqual([e.name for e in live_entries], ["A"])
+
+        # Real secret inside a commented template line is still caught by SEC001
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / ".env.example").write_text("# AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n", encoding="utf-8")
+            (r / "app.py").write_text('import os\nk = os.environ.get("AWS_ACCESS_KEY_ID")\n', encoding="utf-8")
+            sec_report = run_audit(r)
+            self.assertTrue(any(f.rule_id == "SEC001" for f in sec_report.findings))
+
+    def test_python_indirect_constants_dicts_and_environ_param(self) -> None:
+        """ENV-043: Resolve module string constants, dict mappings, and Mapping=os.environ params."""
+        code = (
+            "import os\n"
+            'CONST_NAME = "CONST_ENV_KEY"\n'
+            'ANNOTATED_NAME: str = "ANNOTATED_ENV_KEY"\n'
+            'ENV_MAP = {"a": "MAP_ENV_KEY_A", "b": "MAP_ENV_KEY_B"}\n'
+            'x = os.environ.get(CONST_NAME, "")\n'
+            'y = os.environ[ANNOTATED_NAME]\n'
+            'z = os.environ.get(ENV_MAP["a"])\n'
+            "def read_secret(key: str):\n"
+            "    env_var = ENV_MAP.get(key)\n"
+            '    return os.environ.get(env_var, "")\n'
+            "def probe(env=os.environ):\n"
+            '    return env.get("PARAM_ENV_KEY", ""), env["PARAM_REQ_KEY"]\n'
+        )
+        refs = {r.name: r for r in scan_python_source(code, "app.py")}
+        self.assertEqual(
+            set(refs),
+            {
+                "CONST_ENV_KEY",
+                "ANNOTATED_ENV_KEY",
+                "MAP_ENV_KEY_A",
+                "MAP_ENV_KEY_B",
+                "PARAM_ENV_KEY",
+                "PARAM_REQ_KEY",
+            },
+        )
+        self.assertTrue(refs["CONST_ENV_KEY"].has_default)
+        self.assertFalse(refs["ANNOTATED_ENV_KEY"].has_default)
+        self.assertTrue(refs["PARAM_ENV_KEY"].has_default)
+        self.assertFalse(refs["PARAM_REQ_KEY"].has_default)
+
+    def test_python_optional_presence_guard_and_or_fallback(self) -> None:
+        """ENV-033: Treat if os.environ.get(...) guards and `or` fallbacks as has_default=True."""
+        code = (
+            "import os\n"
+            "flag = False\n"
+            'if os.environ.get("GUARD_OPT"):\n'
+            "    flag = True\n"
+            'if not os.getenv("NEG_GUARD_OPT"):\n'
+            "    flag = False\n"
+            'if flag and os.environ.get("AND_GUARD_OPT") == "1":\n'
+            "    flag = True\n"
+            'url = os.environ.get("OR_FALLBACK_OPT") or "https://example.com"\n'
+            'bare = os.environ.get("BARE_GET_REQ")\n'
+            'req = os.environ["SUBSCRIPT_REQ"]\n'
+        )
+        refs = {r.name: r for r in scan_python_source(code, "app.py")}
+        self.assertTrue(refs["GUARD_OPT"].has_default)
+        self.assertTrue(refs["NEG_GUARD_OPT"].has_default)
+        self.assertTrue(refs["AND_GUARD_OPT"].has_default)
+        self.assertTrue(refs["OR_FALLBACK_OPT"].has_default)
+        self.assertFalse(refs["BARE_GET_REQ"].has_default)
+        self.assertFalse(refs["SUBSCRIPT_REQ"].has_default)
+
+    def test_php_one_arg_env_and_coalesce_elvis_fallbacks(self) -> None:
+        """ENV-036: Laravel 1-arg env() and ?? / ?: fallbacks on env/getenv are has_default=True."""
+        self.put(
+            "config/app.php",
+            "<?php\n"
+            "return [\n"
+            "  'a' => env('PHP_ONE_ARG'),\n"
+            "  'b' => env('PHP_NULL_COALESCE') ?? 'fallback',\n"
+            "  'c' => getenv('PHP_GETENV_ELVIS') ?: 'fallback',\n"
+            "  'd' => getenv('PHP_GETENV_COALESCE') ?? 'fallback',\n"
+            "  'e' => getenv('PHP_GETENV_REQ'),\n"
+            "  'f' => getenv('PHP_GETENV_LOCAL_REQ', true),\n"
+            "];\n",
+        )
+        refs = {r.name: r for r in scan_repository(self.root)[0]}
+        self.assertTrue(refs["PHP_ONE_ARG"].has_default)
+        self.assertTrue(refs["PHP_NULL_COALESCE"].has_default)
+        self.assertTrue(refs["PHP_GETENV_ELVIS"].has_default)
+        self.assertTrue(refs["PHP_GETENV_COALESCE"].has_default)
+        self.assertFalse(refs["PHP_GETENV_REQ"].has_default)
+        self.assertFalse(refs["PHP_GETENV_LOCAL_REQ"].has_default)
+
+    def test_ruby_presence_predicates_and_string_interpolation(self) -> None:
+        """ENV-037 & ENV-038: Rails .presence/.present? defaults and Ruby #{} string interpolation."""
+        self.put(
+            "app.rb",
+            'a = ENV["DIRECT_OR"] || "fallback"\n'
+            'b = ENV["PRESENCE_OR"].presence || "fallback"\n'
+            'c = ENV["PRESENT_CHECK"].present?\n'
+            'd = ENV["BLANK_CHECK"].blank?\n'
+            'e = ENV["REQUIRED_BRACKET"]\n'
+            'f = "redis://#{ENV.fetch(\'INTERP_FETCH\', \'mymaster\')}/0"\n'
+            'g = "#{ENV[\'INTERP_BRACKET\']}/callback"\n'
+            'h = "#{ENV[\'INTERP_OR\'] || \'default\'}"\n'
+            'plain = "ENV[\'PLAIN_STRING\']"\n'
+            "single = '#{ENV[\"SINGLE_QUOTED\"]}'\n"
+            'escaped = "\\#{ENV[\'ESCAPED_INTERP\']}"\n',
+        )
+        refs = {r.name: r for r in scan_repository(self.root)[0]}
+        self.assertEqual(
+            set(refs),
+            {
+                "DIRECT_OR",
+                "PRESENCE_OR",
+                "PRESENT_CHECK",
+                "BLANK_CHECK",
+                "REQUIRED_BRACKET",
+                "INTERP_FETCH",
+                "INTERP_BRACKET",
+                "INTERP_OR",
+            },
+        )
+        self.assertTrue(refs["DIRECT_OR"].has_default)
+        self.assertTrue(refs["PRESENCE_OR"].has_default)
+        self.assertTrue(refs["PRESENT_CHECK"].has_default)
+        self.assertTrue(refs["BLANK_CHECK"].has_default)
+        self.assertFalse(refs["REQUIRED_BRACKET"].has_default)
+        self.assertTrue(refs["INTERP_FETCH"].has_default)
+        self.assertFalse(refs["INTERP_BRACKET"].has_default)
+        self.assertTrue(refs["INTERP_OR"].has_default)
+        self.assertEqual(refs["INTERP_FETCH"].line, 6)
+        self.assertEqual(refs["INTERP_BRACKET"].line, 7)
+
+    def test_elixir_interpolation_and_or_raise_required(self) -> None:
+        """ENV-029 & ENV-039: Elixir #{} interpolation and System.get_env || raise -> required."""
+        self.put(
+            "runtime.exs",
+            'db_url = System.get_env("REQ_OR_RAISE") || raise "missing"\n'
+            'opt_url = System.get_env("OPT_OR_STR") || "http://localhost"\n'
+            'name = "prefix_#{System.get_env("INTERP_ELIXIR")}"\n'
+            'url = "URL: #{(System.get_env("INTERP_ELIXIR_OPT") || "fallback")}"\n'
+            'plain = "System.get_env(\\"PLAIN_ELIXIR\\")"\n'
+            'escaped = "\\#{System.get_env(\\"ESCAPED_ELIXIR\\")}"\n',
+        )
+        refs = {r.name: r for r in scan_repository(self.root)[0]}
+        self.assertEqual(set(refs), {"REQ_OR_RAISE", "OPT_OR_STR", "INTERP_ELIXIR", "INTERP_ELIXIR_OPT"})
+        self.assertFalse(refs["REQ_OR_RAISE"].has_default)
+        self.assertTrue(refs["OPT_OR_STR"].has_default)
+        self.assertFalse(refs["INTERP_ELIXIR"].has_default)
+        self.assertTrue(refs["INTERP_ELIXIR_OPT"].has_default)
+        self.assertEqual(refs["INTERP_ELIXIR"].line, 3)
+
+    def test_jvm_microprofile_config_property_and_mapping(self) -> None:
+        """ENV-041: Kotlin/Java @ConfigProperty and @ConfigMapping env key normalization."""
+        self.put(
+            "Config.kt",
+            'import org.eclipse.microprofile.config.inject.ConfigProperty\n'
+            'class Svc(\n'
+            '    @param:ConfigProperty(name = "encryption.master-key") val masterKey: String,\n'
+            '    @ConfigProperty(name = "demo.enabled", defaultValue = "false") val demo: Boolean,\n'
+            ')\n'
+            '@ConfigMapping(prefix = "worker.health")\n'
+            'interface WorkerHealthCfg\n'
+            'val direct = System.getenv("DIRECT_KOTLIN_ENV")\n',
+        )
+        self.put(
+            "AppCfg.java",
+            'class AppCfg {\n'
+            '    @ConfigProperty(name = "reset-admin-password") String resetPw;\n'
+            '    @ConfigMapping(prefix = "scheduler") interface Sched {}\n'
+            '}\n',
+        )
+        refs = {r.name: r for r in scan_repository(self.root)[0]}
+        self.assertEqual(
+            set(refs),
+            {
+                "ENCRYPTION_MASTER_KEY",
+                "DEMO_ENABLED",
+                "WORKER_HEALTH",
+                "DIRECT_KOTLIN_ENV",
+                "RESET_ADMIN_PASSWORD",
+                "SCHEDULER",
+            },
+        )
+        self.assertFalse(refs["ENCRYPTION_MASTER_KEY"].has_default)
+        self.assertTrue(refs["DEMO_ENABLED"].has_default)
+        self.assertFalse(refs["WORKER_HEALTH"].has_default)
+        self.assertFalse(refs["RESET_ADMIN_PASSWORD"].has_default)
+        self.assertFalse(refs["SCHEDULER"].has_default)
+
+    def test_exclude_tests_esm_and_cjs_suffixes(self) -> None:
+        """ENV-044: Exclude *.test.mjs, *.spec.mjs, *.test.cjs, *.spec.cjs when exclude_tests=True."""
+        self.put("scripts/app.test.js", "process.env.TEST_JS_VAR\n")
+        self.put("scripts/app.test.mjs", "process.env.TEST_MJS_VAR\n")
+        self.put("scripts/app.spec.mjs", "process.env.SPEC_MJS_VAR\n")
+        self.put("scripts/app.test.cjs", "process.env.TEST_CJS_VAR\n")
+        self.put("scripts/app.spec.cjs", "process.env.SPEC_CJS_VAR\n")
+        self.put("scripts/runtime.mjs", "process.env.PROD_MJS_VAR\n")
+        refs = {r.name for r in scan_repository(self.root, exclude_tests=True)[0]}
+        self.assertEqual(refs, {"PROD_MJS_VAR"})
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+    def test_sec002_placeholder_and_secret_file_path(self) -> None:
+        """ENV-046 & ENV-058: Skip *_FILE paths and change-me-* placeholders in SEC002."""
+        from envscope.dotenv_parser import parse_dotenv_text
+        from envscope.security import audit_template_secrets
+
+        entries, _ = parse_dotenv_text(
+            'POSTGRES_PASSWORD="change-me-postgres"\n'
+            'DB_PASSWORD_FILE=/run/secrets/db_prod_password_token_v1\n',
+            ".env.example",
+        )
+        findings = audit_template_secrets(entries)
+        self.assertEqual([f for f in findings if f.rule_id == "SEC002"], [])
+
+    def test_python_guarded_environ_subscript(self) -> None:
+        """ENV-053: Guarded os.environ["KEY"] inside if os.environ.get("KEY") is has_default=True."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = Path(tmp)
+            (r / "ml.py").write_text(
+                'import os\n'
+                'if os.environ.get("OPT_THREADS"):\n'
+                '    t = os.environ["OPT_THREADS"]\n'
+                'if "OPT_MODE" in os.environ:\n'
+                '    m = os.environ["OPT_MODE"]\n'
+                'req = os.environ["REQ_KEY"]\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(r)
+            by_name = {}
+            for ref in refs:
+                by_name.setdefault(ref.name, []).append(ref)
+            self.assertTrue(all(x.has_default for x in by_name["OPT_THREADS"]))
+            self.assertTrue(all(x.has_default for x in by_name["OPT_MODE"]))
+            self.assertFalse(any(x.has_default for x in by_name["REQ_KEY"]))
+
+    def test_ci_scripts_builtins_and_template_test_paths(self) -> None:
+        """ENV-050, ENV-054, ENV-055: .github/scripts CI exclusion, builtins, .envrc.example, .rake, test configs."""
+        from envscope.analyzer import run_audit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            r = Path(tmp)
+            (r / ".envrc.example").write_text("export APP_SECRET=placeholder\n", encoding="utf-8")
+            (r / ".github" / "scripts").mkdir(parents=True)
+            (r / ".github" / "scripts" / "release.py").write_text(
+                'import os\nx = os.environ["GITHUB_OUTPUT"]\ny = os.environ["CI_ONLY_VAR"]\n',
+                encoding="utf-8",
+            )
+            (r / "config" / "environments").mkdir(parents=True)
+            (r / "config" / "environments" / "test.rb").write_text('ENV["RUBY_TEST_ONLY"]\n', encoding="utf-8")
+            (r / "config" / "test.exs").write_text('System.get_env("EX_TEST_ONLY")\n', encoding="utf-8")
+            (r / "tasks.rake").write_text('x = ENV.fetch("APP_SECRET")\ny = ENV["RAILS_ENV"]\n', encoding="utf-8")
+            (r / "go_build.sh").write_text('echo "${CGO_ENABLED}" "${ERL_AFLAGS}" "${GOTOOLCHAIN}"\n', encoding="utf-8")
+
+            res = run_audit(r, exclude_tests=True, exclude_ci=True)
+            self.assertIn("APP_SECRET", res.declared_vars)
+            self.assertIn("APP_SECRET", res.code_vars)
+            for excluded in ("GITHUB_OUTPUT", "CI_ONLY_VAR", "RUBY_TEST_ONLY", "EX_TEST_ONLY", "RAILS_ENV", "CGO_ENABLED", "ERL_AFLAGS", "GOTOOLCHAIN"):
+                self.assertNotIn(excluded, res.code_vars)
+
+    def test_k8s_bound_env_and_js_param_alias_next_runtime(self) -> None:
+        """ENV-056 & ENV-059: K8s value/valueFrom has_default=True; JS env=process.env alias & NEXT_RUNTIME builtin."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = Path(tmp)
+            (r / "ds.yaml").write_text(
+                "apiVersion: apps/v1\nkind: DaemonSet\nspec:\n  containers:\n"
+                "    - name: a\n      env:\n        - name: NODE_NAME\n"
+                "          valueFrom:\n            fieldRef:\n              fieldPath: spec.nodeName\n"
+                "        - name: STATIC_FLAG\n          value: \"true\"\n",
+                encoding="utf-8",
+            )
+            (r / "delivery.cjs").write_text(
+                'function resolve(env = process.env) {\n'
+                '  return (env.EMAIL_PROVIDER || "").trim();\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (r / "instrumentation.ts").write_text(
+                'if (process.env.NEXT_RUNTIME === "nodejs") { console.log(process.env.APP_URL); }\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(r)
+            by_name = {ref.name: ref for ref in refs}
+            self.assertTrue(by_name["NODE_NAME"].has_default)
+            self.assertTrue(by_name["STATIC_FLAG"].has_default)
+            self.assertIn("EMAIL_PROVIDER", by_name)
+            self.assertIn("APP_URL", by_name)
+            self.assertNotIn("NEXT_RUNTIME", by_name)
