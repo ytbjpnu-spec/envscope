@@ -147,8 +147,9 @@ class TestBacklogHardening(unittest.TestCase):
         self.assertTrue(refs["PHP_NULL_COALESCE"].has_default)
         self.assertTrue(refs["PHP_GETENV_ELVIS"].has_default)
         self.assertTrue(refs["PHP_GETENV_COALESCE"].has_default)
-        self.assertFalse(refs["PHP_GETENV_REQ"].has_default)
-        self.assertFalse(refs["PHP_GETENV_LOCAL_REQ"].has_default)
+        # ENV-052: PHP getenv() returns false without throwing when unset
+        self.assertTrue(refs["PHP_GETENV_REQ"].has_default)
+        self.assertTrue(refs["PHP_GETENV_LOCAL_REQ"].has_default)
 
     def test_ruby_presence_predicates_and_string_interpolation(self) -> None:
         """ENV-037 & ENV-038: Rails .presence/.present? defaults and Ruby #{} string interpolation."""
@@ -347,6 +348,170 @@ class TestBacklogHardening(unittest.TestCase):
             self.assertIn("APP_URL", by_name)
             self.assertNotIn("NEXT_RUNTIME", by_name)
 
+
+    def test_rust_optional_env_and_cargo_builtins_and_test_paths(self) -> None:
+        """ENV-047 & ENV-048: Rust option_env!/unwrap_or optionality, Cargo built-ins, and Rust test paths."""
+        self.put(
+            "src/config.rs",
+            'use std::env;\n'
+            'pub fn load() {\n'
+            '    let req = env::var("RUST_REQ_VAR").expect("missing");\n'
+            '    let opt1 = option_env!("RUST_OPT_MACRO");\n'
+            '    let opt2 = env::var("RUST_OPT_OK").ok();\n'
+            '    let opt3 = env::var("RUST_OPT_OR").unwrap_or_else(|_| "def".into());\n'
+            '    let opt4 = env::var("RUST_OPT_DEFAULT").unwrap_or_default();\n'
+            '    let cargo_ver = env!("CARGO_PKG_VERSION");\n'
+            '    let manifest = env!("CARGO_MANIFEST_DIR");\n'
+            '}\n',
+        )
+        self.put(
+            "src/integration_test.rs",
+            'fn helper() { let _ = std::env::var("RUST_TEST_ONLY"); }\n',
+        )
+        self.put(
+            "src/test_helpers.rs",
+            'pub fn setup() { let _ = std::env::var("RUST_TEST_HELPER_ONLY"); }\n',
+        )
+        refs_list, _, _ = scan_repository(self.root, exclude_tests=True)
+        refs = {r.name: r for r in refs_list}
+        self.assertIn("RUST_REQ_VAR", refs)
+        self.assertFalse(refs["RUST_REQ_VAR"].has_default)
+        for name in ("RUST_OPT_MACRO", "RUST_OPT_OK", "RUST_OPT_OR", "RUST_OPT_DEFAULT"):
+            self.assertIn(name, refs)
+            self.assertTrue(refs[name].has_default, f"{name} should be optional")
+        self.assertNotIn("CARGO_PKG_VERSION", refs)
+        self.assertNotIn("CARGO_MANIFEST_DIR", refs)
+        self.assertNotIn("RUST_TEST_ONLY", refs)
+        self.assertNotIn("RUST_TEST_HELPER_ONLY", refs)
+
+    def test_ruby_write_assignment_guards_and_const_indirection(self) -> None:
+        """ENV-049 & ENV-067: Ruby ENV[]= write skip, conditional/comparison guards, and constant indirection."""
+        self.put(
+            "app/lib/public_signup.rb",
+            'module PublicSignup\n'
+            '  ENV_VAR = "ALLOW_PUBLIC_SIGNUP".freeze\n'
+            '  FETCH_VAR = "SIGNUP_MODE"\n'
+            '  def self.enabled?\n'
+            '    ENV["WRITTEN_ONLY"] = "1"\n'
+            '    return false if ENV["GUARDED_FLAG"]\n'
+            '    active = ENV["COMPARED_FLAG"] == "true"\n'
+            '    mode = ENV.fetch(FETCH_VAR, "closed")\n'
+            '    ENV[ENV_VAR]\n'
+            '  end\n'
+            'end\n',
+        )
+        refs = {r.name: r for r in scan_repository(self.root)[0]}
+        self.assertNotIn("WRITTEN_ONLY", refs)
+        self.assertIn("GUARDED_FLAG", refs)
+        self.assertTrue(refs["GUARDED_FLAG"].has_default)
+        self.assertIn("COMPARED_FLAG", refs)
+        self.assertTrue(refs["COMPARED_FLAG"].has_default)
+        self.assertIn("ALLOW_PUBLIC_SIGNUP", refs)
+        self.assertFalse(refs["ALLOW_PUBLIC_SIGNUP"].has_default)
+        self.assertIn("SIGNUP_MODE", refs)
+        self.assertTrue(refs["SIGNUP_MODE"].has_default)
+
+    def test_yaml_commented_erb_skipped_and_active_erb_kept(self) -> None:
+        """ENV-068: YAML # comment lines with ERB ENV reads are skipped while active ERB reads are preserved."""
+        self.put(
+            "config/database.yml",
+            'production:\n'
+            '#   url: <%= ENV["COMMENTED_ONLY_URL"] %>\n'
+            '  password: <%= ENV["ACTIVE_DB_PASSWORD"] %>\n',
+        )
+        refs = {r.name: r for r in scan_repository(self.root)[0]}
+        self.assertNotIn("COMMENTED_ONLY_URL", refs)
+        self.assertIn("ACTIVE_DB_PASSWORD", refs)
+        self.assertEqual(refs["ACTIVE_DB_PASSWORD"].line, 3)
+
+    def test_elixir_dotenvy_and_erlang_c_builtins(self) -> None:
+        """ENV-063 & ENV-064: Elixir Dotenvy env!/2,3 extraction and Erlang/C/C++ built-in filtering."""
+        self.put(
+            "config/runtime.exs",
+            'import Dotenvy\n'
+            'secret = env!("SECRET_KEY_BASE", :string!)\n'
+            'port = env!("PORT_NUM", :integer, 4000)\n'
+            'host = Dotenvy.env!("APP_HOST", :string)\n'
+            'mode = Dotenvy.env!("APP_MODE", :string, "prod")\n'
+            'erl = System.get_env("ERL_FLAGS")\n',
+        )
+        self.put("scripts/build.sh", 'echo "${CC}" "${CXX}" "${CPATH}" "${CUSTOM_FLAG}"\n')
+        refs = {r.name: r for r in scan_repository(self.root)[0]}
+        self.assertIn("SECRET_KEY_BASE", refs)
+        self.assertFalse(refs["SECRET_KEY_BASE"].has_default)
+        self.assertIn("PORT_NUM", refs)
+        self.assertTrue(refs["PORT_NUM"].has_default)
+        self.assertIn("APP_HOST", refs)
+        self.assertFalse(refs["APP_HOST"].has_default)
+        self.assertIn("APP_MODE", refs)
+        self.assertTrue(refs["APP_MODE"].has_default)
+        self.assertIn("CUSTOM_FLAG", refs)
+        for builtin in ("ERL_FLAGS", "CC", "CXX", "CPATH"):
+            self.assertNotIn(builtin, refs)
+
+    def test_go_const_indirection_builtins_and_test_helpers(self) -> None:
+        """ENV-060 & ENV-061: Go same-file & cross-package const indirection, Go built-ins, and test helpers."""
+        self.put(
+            "internal/app/http.go",
+            'package app\n'
+            'const OpsAddrSetting = "OPS_LISTEN_ADDR"\n',
+        )
+        self.put(
+            "cmd/server/main.go",
+            'package main\n'
+            'import "os"\n'
+            'const (\n'
+            '    localKey = "LOCAL_GO_KEY"\n'
+            ')\n'
+            'func main() {\n'
+            '    _ = os.Getenv(app.OpsAddrSetting)\n'
+            '    _, _ = os.LookupEnv(localKey)\n'
+            '    _ = os.Getenv("GORACE")\n'
+            '    _ = os.Getenv("GOMAXPROCS")\n'
+            '}\n',
+        )
+        self.put(
+            "internal/testchild/helper.go",
+            'package testchild\nimport "os"\nfunc f() { _ = os.Getenv("TESTCHILD_ONLY") }\n',
+        )
+        refs = {r.name: r for r in scan_repository(self.root, exclude_tests=True)[0]}
+        self.assertIn("OPS_LISTEN_ADDR", refs)
+        self.assertIn("LOCAL_GO_KEY", refs)
+        self.assertNotIn("GORACE", refs)
+        self.assertNotIn("GOMAXPROCS", refs)
+        self.assertNotIn("TESTCHILD_ONLY", refs)
+
+    def test_nginx_template_spring_value_and_named_env_example_discovery(self) -> None:
+        """ENV-051 & ENV-065: *.template envsubst, Spring/Kotlin @Value, and *.env.example auto-discovery."""
+        self.put(
+            "nginx/default.conf.template",
+            '# comment ${IGNORED_COMMENT}\n'
+            'proxy_pass http://${UPSTREAM_HOST}:${UPSTREAM_PORT:-8080};\n',
+        )
+        self.put(
+            "src/AppConfig.kt",
+            'class AppConfig(\n'
+            '    @Value("\\${KOTLIN_REQ_KEY}") val req: String,\n'
+            '    @param:Value("\\${KOTLIN_DEF_KEY:fallback}") val defVal: String\n'
+            ')\n',
+        )
+        self.put(
+            "stack.env.example",
+            'UPSTREAM_HOST=localhost\n'
+            'UPSTREAM_PORT=8080\n'
+            'KOTLIN_REQ_KEY=placeholder\n'
+            'KOTLIN_DEF_KEY=fallback\n',
+        )
+        report = run_audit(self.root)
+        declared = {e.name for e in report.declared_entries}
+        self.assertEqual(declared, {"UPSTREAM_HOST", "UPSTREAM_PORT", "KOTLIN_REQ_KEY", "KOTLIN_DEF_KEY"})
+        refs = {r.name: r for r in report.code_references}
+        self.assertNotIn("IGNORED_COMMENT", refs)
+        self.assertFalse(refs["UPSTREAM_HOST"].has_default)
+        self.assertTrue(refs["UPSTREAM_PORT"].has_default)
+        self.assertFalse(refs["KOTLIN_REQ_KEY"].has_default)
+        self.assertTrue(refs["KOTLIN_DEF_KEY"].has_default)
+        self.assertEqual([f for f in report.findings if f.severity == "error"], [])
 
 if __name__ == "__main__":
     unittest.main()

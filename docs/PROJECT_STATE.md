@@ -1,6 +1,6 @@
 # PROJECT_STATE.md
 
-- **Last Updated**: 2026-12-15
+- **Last Updated**: 2026-12-18
 - **Project Name**: `envscope`
 - **Current Version**: `0.2.0`
 - **License**: MIT
@@ -33,4 +33,5 @@
 - Python AST resolution for module string constants, string-valued dict mappings, `Mapping = os.environ` default parameters, and optional presence guards / `or` fallbacks.
 - Multi-language precision improvements: PHP 1-arg `env()` & `??`/`?:` fallbacks, Rails `.presence`/`.present?`/`.blank?` defaults, Ruby & Elixir `#{...}` string interpolation scanning, Elixir `|| raise` required classification, Kotlin/Java MicroProfile `@ConfigProperty`/`@ConfigMapping` extraction, and `.test.mjs`/`.spec.mjs`/`.test.cjs`/`.spec.cjs` test exclusions.
 - Placeholder & secret-file hygiene (`SEC002` skips `*_FILE` secret file paths and `change-me-*` placeholders), Python guarded `os.environ["KEY"]` subscript detection, `.github/scripts` CI exclusion, direnv `.envrc.example` auto-discovery, `.rake` scanning, Rails/Elixir test-config exclusions (`config/environments/test.rb`, `config/test.exs`), Kubernetes `value`/`valueFrom` bound-env handling, JS/TS `env = process.env` parameter alias scanning, and expanded GitHub Actions / Erlang / Go / Next.js / Bundler built-ins.
-- 49 local unit tests; no claim of CI success for these unreleased local commits.
+- Multi-language & template precision (2026-12-18): Rust `option_env!`/`.ok()`/`.unwrap_or*` optionality & Cargo built-ins/test paths, Ruby `ENV[]=` write skip, conditional/comparison guards & constant indirection, YAML `#` comment ERB skip, PHP `getenv()` optionality, Elixir Dotenvy `env!/2,3` & Erlang/C/C++ built-ins, Go same-file/cross-package `const` indirection & runtime built-ins/test helpers, Nginx/envsubst `*.template` & Spring/Kotlin `@Value`, and `*.env.example` template auto-discovery.
+- 55 local unit tests; no claim of CI success for this unreleased local commit.

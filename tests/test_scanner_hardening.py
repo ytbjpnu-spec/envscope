@@ -66,7 +66,7 @@ return [
         refs = self.refs()
         self.assertEqual(set(refs), {"APP_KEY", "APP_PORT", "RAW_KEY", "DIRECT_KEY"})
         self.assertTrue(refs["APP_PORT"].has_default)
-        self.assertFalse(refs["RAW_KEY"].has_default)
+        self.assertTrue(refs["RAW_KEY"].has_default)
         self.assertTrue(refs["DIRECT_KEY"].has_default)
 
     def test_elixir_jvm(self):

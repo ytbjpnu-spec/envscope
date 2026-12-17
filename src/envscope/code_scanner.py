@@ -75,9 +75,19 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "NEXT_RUNTIME",
     "BUNDLE_GEMFILE", "BUNDLE_PATH", "BUNDLE_WITHOUT", "BUNDLE_DEPLOYMENT",
     "BUNDLE_FORCE_RUBY_PLATFORM", "RAILS_ENV", "CODESPACES", "TEST_ENV_NUMBER",
+    # Rust/Cargo compile-time & runtime built-ins (ENV-047)
+    "CARGO_MANIFEST_DIR", "CARGO_PKG_VERSION", "CARGO_PKG_NAME", "CARGO_PKG_AUTHORS",
+    "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE", "CARGO_PKG_REPOSITORY",
+    "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL",
+    "CARGO_PROFILE_RELEASE_DEBUG", "OUT_DIR", "RUST_BACKTRACE", "RUST_LOG", "RUSTFLAGS",
+    # Go runtime/toolchain built-ins (ENV-061)
+    "GORACE", "GODEBUG", "GOMAXPROCS", "GOWORK", "GOPATH", "GOROOT",
+    "GOOS", "GOARCH", "GOPROXY", "GOSUMDB",
+    # Erlang & C/C++ toolchain built-ins (ENV-064)
+    "ERL_FLAGS", "CC", "CXX", "CPATH",
 }
 
-TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e"}
+TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e", "testchild", "testutil", "testutils", "testhelpers", "proxytest"}
 
 
 def is_test_path(rel_path: Path) -> bool:
@@ -93,7 +103,9 @@ def is_test_path(rel_path: Path) -> bool:
         return True
     if name.startswith("test_") and name.endswith(".py"):
         return True
-    if name.endswith(("_test.py", "_test.go", ".test.js", ".test.ts", ".test.jsx", ".test.tsx", ".test.mjs", ".test.cjs")):
+    if name.endswith(("_test.py", "_test.go", "_test.rs", "_tests.rs", ".test.js", ".test.ts", ".test.jsx", ".test.tsx", ".test.mjs", ".test.cjs")):
+        return True
+    if name in ("test_helpers.rs", "test_utils.rs"):
         return True
     if name.endswith((".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx", ".spec.mjs", ".spec.cjs")):
         return True
@@ -651,6 +663,97 @@ def _scan_k8s_yaml(text: str, file_path: str) -> List[EnvReference]:
     return refs
 
 
+_GO_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)", re.M)
+_GO_CONST_SINGLE_RE = re.compile(r'^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:string\s*)?=\s*"([A-Z][A-Z0-9_]{1,})"', re.M)
+_GO_CONST_BLOCK_RE = re.compile(r"^\s*const\s*\(([^)]*)\)", re.M | re.S)
+_GO_CONST_LINE_RE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:string\s*)?=\s*"([A-Z][A-Z0-9_]{1,})"', re.M)
+_GO_CONST_REF_RE = re.compile(r"\bos\.(?:Getenv|LookupEnv)\(\s*(?:([A-Za-z_][A-Za-z0-9_]*)\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\)")
+
+
+def _extract_go_file_constants(text: str) -> Tuple[str, Dict[str, str]]:
+    pkg_m = _GO_PKG_RE.search(text)
+    pkg = pkg_m.group(1) if pkg_m else ""
+    consts: Dict[str, str] = {}
+    for m in _GO_CONST_SINGLE_RE.finditer(text):
+        consts[m.group(1)] = m.group(2)
+    for bm in _GO_CONST_BLOCK_RE.finditer(text):
+        for lm in _GO_CONST_LINE_RE.finditer(bm.group(1)):
+            consts[lm.group(1)] = lm.group(2)
+    return pkg, consts
+
+
+def _scan_go(
+    text: str,
+    file_path: str,
+    repo_go_consts: Dict[Tuple[str, str], str] | None = None,
+) -> List[EnvReference]:
+    refs = _scan_regex_lines(text, file_path, GO_PATTERNS, "go")
+    pkg, local_consts = _extract_go_file_constants(text)
+    seen = {(r.name, r.line) for r in refs}
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("//") or stripped.startswith("/*"):
+            continue
+        for m in _GO_CONST_REF_RE.finditer(line):
+            qual_pkg, ident = m.group(1), m.group(2)
+            resolved: str | None = None
+            if qual_pkg is None:
+                resolved = local_consts.get(ident)
+                if resolved is None and repo_go_consts and pkg:
+                    resolved = repo_go_consts.get((pkg, ident))
+            elif repo_go_consts:
+                resolved = repo_go_consts.get((qual_pkg, ident))
+            if resolved and (resolved, line_no) not in seen:
+                seen.add((resolved, line_no))
+                refs.append(EnvReference(name=resolved, file_path=file_path, line=line_no, source_kind="go"))
+    return refs
+
+
+_RUST_OPTIONAL_CHAIN_RE = re.compile(
+    r"^\s*(?:\.ok\s*\(|\.unwrap_or(?:_else|_default)?\s*\(|\.map_or(?:_else)?\s*\(|\.is_(?:ok|err|some|none)\s*\()"
+)
+_RUST_OPTION_ENV_RE = re.compile(r'\boption_env!\(\s*"([A-Z][A-Z0-9_]{1,})"\s*\)')
+_RUST_ENV_MACRO_RE = re.compile(r'(?<!option_)\benv!\(\s*"([A-Z][A-Z0-9_]{1,})"\s*\)')
+_RUST_ENV_VAR_RE = re.compile(r'\benv::(?:var|var_os)\(\s*"([A-Z][A-Z0-9_]{1,})"\s*\)')
+
+
+def _scan_rust(text: str, file_path: str) -> List[EnvReference]:
+    refs: List[EnvReference] = []
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
+        stripped = line.lstrip()
+        if stripped.startswith("//") or stripped.startswith("/*"):
+            continue
+        next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+        for m in _RUST_OPTION_ENV_RE.finditer(line):
+            refs.append(EnvReference(name=m.group(1), file_path=file_path, line=line_no, source_kind="rust", has_default=True))
+        for m in _RUST_ENV_MACRO_RE.finditer(line):
+            refs.append(EnvReference(name=m.group(1), file_path=file_path, line=line_no, source_kind="rust", has_default=False))
+        for m in _RUST_ENV_VAR_RE.finditer(line):
+            tail = line[m.end():]
+            before = line[:m.start()]
+            has_default = (
+                bool(_RUST_OPTIONAL_CHAIN_RE.match(tail))
+                or (not tail.strip() and bool(_RUST_OPTIONAL_CHAIN_RE.match(next_line)))
+                or bool(re.search(r"\bif\s+let\s+(?:Ok|Some)\s*\(", before))
+            )
+            refs.append(EnvReference(name=m.group(1), file_path=file_path, line=line_no, source_kind="rust", has_default=has_default))
+    return refs
+
+
+def _scan_template(text: str, file_path: str) -> List[EnvReference]:
+    refs: List[EnvReference] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        for m in SHELL_VAR_PATTERN.finditer(line):
+            name = m.group(1)
+            has_default = m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "="))
+            refs.append(EnvReference(name=name, file_path=file_path, line=line_no, source_kind="template", has_default=has_default))
+    return refs
+
+
 def _scan_regex_lines(
     text: str, file_path: str, patterns: Iterable[re.Pattern[str]], source_kind: str
 ) -> List[EnvReference]:
@@ -741,7 +844,7 @@ def _scan_docker(text: str, file_path: str) -> List[EnvReference]:
     return refs
 
 
-def scan_file(path: Path, rel_root: Path, include_builtins: bool = False) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
+def scan_file(path: Path, rel_root: Path, include_builtins: bool = False, repo_go_consts: Dict[Tuple[str, str], str] | None = None) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
     """Scan a single source or config file and return (references, inline_ignores)."""
     rel_path = str(path.relative_to(rel_root))
     name_lower = path.name.lower()
@@ -764,10 +867,12 @@ def scan_file(path: Path, rel_root: Path, include_builtins: bool = False) -> Tup
         from envscope.literal_scanner import scan_literal_source
         return scan_literal_source(text, rel_path, suffix), ignores
     if suffix == ".go":
-        return _scan_regex_lines(text, rel_path, GO_PATTERNS, "go"), ignores
+        return _scan_go(text, rel_path, repo_go_consts=repo_go_consts), ignores
     if suffix == ".rs":
         from envscope.literal_scanner import scan_clap_attributes
-        return _scan_regex_lines(text, rel_path, RUST_PATTERNS, "rust") + scan_clap_attributes(text, rel_path), ignores
+        return _scan_rust(text, rel_path) + scan_clap_attributes(text, rel_path), ignores
+    if suffix == ".template":
+        return _scan_template(text, rel_path), ignores
     if suffix in (".sh", ".bash", ".zsh"):
         return _scan_shell(text, rel_path), ignores
     if name_lower == "dockerfile" or name_lower.startswith("dockerfile."):
@@ -790,7 +895,7 @@ def scan_file(path: Path, rel_root: Path, include_builtins: bool = False) -> Tup
             return refs, ignores
         k8s_refs = _scan_k8s_yaml(text, rel_path)
         from envscope.literal_scanner import scan_literal_source
-        return k8s_refs + scan_literal_source(text, rel_path, ".erb"), ignores
+        return k8s_refs + scan_literal_source(text, rel_path, ".yaml_erb"), ignores
 
     return [], ignores
 
@@ -811,6 +916,24 @@ def scan_repository(
     all_refs: List[EnvReference] = []
     ignores_by_file: Dict[str, Dict[int, Set[str]]] = {}
     scanned_count = 0
+    repo_go_consts: Dict[Tuple[str, str], str] = {}
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in excluded)
+        for filename in sorted(filenames):
+            if not filename.lower().endswith(".go"):
+                continue
+            fp = Path(dirpath) / filename
+            if fp.is_symlink():
+                continue
+            try:
+                go_text = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            pkg_name, file_consts = _extract_go_file_constants(go_text)
+            if pkg_name:
+                for cname, cval in file_consts.items():
+                    repo_go_consts.setdefault((pkg_name, cname), cval)
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded)
@@ -843,7 +966,7 @@ def scan_repository(
                     ".zsh",
                     ".yml",
                     ".yaml",
-                    ".rb", ".rake", ".php", ".ex", ".exs", ".kt", ".kts", ".java", ".erb", ".properties", ".conf",
+                    ".rb", ".rake", ".php", ".ex", ".exs", ".kt", ".kts", ".java", ".erb", ".properties", ".conf", ".template",
                 )
                 or name_lower == "dockerfile"
                 or name_lower.startswith("dockerfile.")
@@ -852,7 +975,7 @@ def scan_repository(
                 continue
             if exclude_tests and is_test_path(file_path.relative_to(root)):
                 continue
-            refs, file_ignores = scan_file(file_path, root, include_builtins=include_builtins)
+            refs, file_ignores = scan_file(file_path, root, include_builtins=include_builtins, repo_go_consts=repo_go_consts)
             scanned_count += 1
             if file_ignores:
                 rel_path = str(file_path.relative_to(root))

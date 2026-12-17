@@ -20,6 +20,11 @@ def _find_first_existing(root: Path, candidates: tuple[str, ...]) -> Optional[Pa
         p = root / name
         if p.is_file():
             return p
+    # Fallback for named template files such as stack.env.example / shared.env.example (ENV-065)
+    for pattern in ("*.env.example", "*.env.template", "*.env.sample"):
+        matches = sorted(p for p in root.glob(pattern) if p.is_file())
+        if matches:
+            return matches[0]
     return None
 
 

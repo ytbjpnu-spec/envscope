@@ -43,3 +43,16 @@
 - `src/envscope/code_scanner.py`: Classified Python `os.environ["KEY"]` inside `if os.environ.get("KEY"):` / `if "KEY" in os.environ:` guards as `has_default=True` (`ENV-053`); classified Kubernetes `env:` entries with inline `value:` or `valueFrom:` as `has_default=True` (`ENV-056`); added JS/TS `env = process.env` parameter alias scanning (`ENV-059`); expanded `IGNORED_BUILTIN_VARS` with GitHub Actions runner (`GITHUB_OUTPUT`, `GITHUB_STEP_SUMMARY`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_EVENT_PATH`), Erlang/Go (`ERL_AFLAGS`, `CGO_ENABLED`, `GOTOOLCHAIN`), Next.js (`NEXT_RUNTIME`), and Ruby/Bundler/Codespaces (`BUNDLE_*`, `RAILS_ENV`, `CODESPACES`, `TEST_ENV_NUMBER`) built-ins (`ENV-050`, `ENV-054`, `ENV-059`).
 - Added 4 regression test methods in `tests/test_backlog_hardening.py` (49/49 local `unittest` passing).
 
+## 2026-12-18 — Multi-language constant indirection, optionality & template discovery hardening
+- `src/envscope/analyzer.py`: Added fallback auto-discovery for named templates (`*.env.example`, `*.env.template`, `*.env.sample`, e.g. `stack.env.example`, `shared.env.example`) (`ENV-065`).
+- `src/envscope/literal_scanner.py`:
+  - Skipped Ruby `ENV["KEY"] = ...` write assignments, classified Ruby conditional/comparison guards as `has_default=True`, and added Ruby constant indirection (`ENV_VAR = "KEY".freeze` → `ENV[ENV_VAR]` / `ENV.fetch(ENV_VAR)`) (`ENV-049`, `ENV-067`).
+  - Added `.yaml_erb` mode to skip YAML `#` comment lines containing Rails ERB `<%= ENV["..."] %>` while preserving line numbers (`ENV-068`).
+  - Classified PHP `getenv('KEY')` as `has_default=True` (`ENV-052`).
+  - Added Elixir Dotenvy `env!/2`, `env!/3`, `Dotenvy.env!/2,3` extraction (`ENV-063`).
+  - Added Kotlin/Java Spring `@Value("\${KEY}")` / `@Value("\${KEY:default}")` extraction (`ENV-051`).
+- `src/envscope/code_scanner.py`:
+  - Added Rust `option_env!()` and `.ok()`/`.unwrap_or*`/`.map_or*`/`if let Ok|Some` optional classification (`ENV-048`), Cargo/Rust built-ins and `*_test.rs`/`*_tests.rs`/`test_helpers.rs`/`test_utils.rs` test exclusions (`ENV-047`).
+  - Added Go same-file and cross-package `const` string indirection for `os.Getenv`/`os.LookupEnv` (`ENV-060`), Go runtime built-ins (`GORACE`, `GODEBUG`, `GOMAXPROCS`, `GOWORK`, etc.) and Go test helper package exclusions (`testchild`, `testutil`, `proxytest`, etc.) (`ENV-061`), plus Erlang/C/C++ built-ins (`ERL_FLAGS`, `CC`, `CXX`, `CPATH`) (`ENV-064`).
+  - Added Nginx/envsubst `*.template` scanning (`ENV-051`).
+- Added 6 regression test methods in `tests/test_backlog_hardening.py` (55/55 local `unittest` passing).

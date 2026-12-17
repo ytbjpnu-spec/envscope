@@ -105,6 +105,22 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
     def at(i: int) -> str:
         return values[i] if i < n else ""
 
+    ruby_consts: dict[str, str] = {}
+    if lang == "ruby":
+        for idx in range(n - 2):
+            if (tokens[idx].lastgroup == "word"
+                    and re.fullmatch(r"[A-Z][A-Z0-9_]*", values[idx])
+                    and values[idx + 1] == "="
+                    and is_literal(idx + 2)):
+                ruby_consts[values[idx]] = values[idx + 2][1:-1]
+
+    def resolve_ruby_key(i: int) -> str | None:
+        if is_literal(i):
+            return values[i][1:-1]
+        if i < n and values[i] in ruby_consts:
+            return ruby_consts[values[i]]
+        return None
+
     def find_closing_paren(open_idx: int) -> int:
         depth = 0
         for idx in range(open_idx, n):
@@ -127,16 +143,35 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
         k = -1
         has_default = False
         if lang == "ruby" and token == "ENV" and (i == 0 or values[i-1] not in (".", "::")):
-            if at(i+1) == "[" and is_literal(i+2) and at(i+3) == "]":
-                k = i+2
+            if at(i+1) == "[" and resolve_ruby_key(i+2) is not None and at(i+3) == "]":
+                # Skip write assignments: ENV["KEY"] = ... (ENV-049)
+                if at(i+4) == "=" and at(i+5) not in ("=", "~"):
+                    continue
+                resolved_key = resolve_ruby_key(i+2)
+                is_guard_before = i > 0 and values[i-1] in ("if", "unless", "elsif", "!", "&&", "and")
+                is_cmp_after = (
+                    (at(i+4) == "=" and at(i+5) in ("=", "~"))
+                    or (at(i+4) == "!" and at(i+5) in ("=", "~"))
+                    or at(i+4) == "?"
+                )
                 has_default = (
-                    at(i+4) == "||"
+                    is_guard_before
+                    or is_cmp_after
+                    or at(i+4) == "||"
                     or (at(i+4) == "." and at(i+5) in ("present?", "blank?", "nil?", "empty?", "presence"))
                 )
+                assert resolved_key is not None
+                refs.append(EnvReference(
+                    resolved_key, path,
+                    bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                    lang, has_default=has_default,
+                ))
+                continue
             elif at(i+1) == "." and at(i+2) == "fetch":
-                # Parenthesized literal calls and simple no-parens Ruby calls.
+                # Parenthesized literal/constant calls and simple no-parens Ruby calls (ENV-067).
                 k = i+4 if at(i+3) == "(" else i+3
-                if not is_literal(k):
+                resolved_key = resolve_ruby_key(k)
+                if resolved_key is None:
                     continue
                 after = at(k+1)
                 if at(i+3) == "(" and after not in (",", ")"):
@@ -145,13 +180,40 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                     if k+1 < n and "\n" not in text[tokens[k].end():tokens[k+1].start()]:
                         continue
                 has_default = after == "," or (after == ")" and at(k+2) in ("{", "do", "||"))
+                refs.append(EnvReference(
+                    resolved_key, path,
+                    bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                    lang, has_default=has_default,
+                ))
+                continue
         elif lang == "php" and token in ("env", "getenv") and (i == 0 or values[i-1] not in ("->", "::", "function", "$", ".")):
             if at(i+1) == "(" and is_literal(i+2) and at(i+3) in (",", ")"):
                 k = i+2
                 # Laravel env() and PHP getenv() return null/false when unset without throwing (ENV-036, ENV-052).
                 close_idx = i+3 if at(i+3) == ")" else find_closing_paren(i+1)
                 has_fallback_op = close_idx != -1 and at(close_idx + 1) in ("??", "?:")
-                has_default = token == "env" or has_fallback_op
+                has_default = token in ("env", "getenv") or has_fallback_op
+        elif lang == "elixir" and token == "env!" and (
+            i == 0
+            or values[i-1] not in (".", "def", "defp")
+            or (i >= 2 and values[i-1] == "." and values[i-2] == "Dotenvy")
+        ):
+            # Elixir Dotenvy env!/2, env!/3 and Dotenvy.env!/2,3 (ENV-063)
+            if at(i+1) == "(" and is_literal(i+2):
+                close_idx = find_closing_paren(i+1)
+                if close_idx != -1:
+                    comma_count = 0
+                    depth = 0
+                    for j in range(i+2, close_idx):
+                        v = values[j]
+                        if v in ("(", "[", "{"):
+                            depth += 1
+                        elif v in (")", "]", "}"):
+                            depth -= 1
+                        elif depth == 0 and v == ",":
+                            comma_count += 1
+                    k = i+2
+                    has_default = comma_count >= 2
         elif lang == "php" and token in ("_ENV", "_SERVER") and i and values[i-1] == "$":
             if at(i+1) == "[" and is_literal(i+2) and at(i+3) == "]":
                 k = i+2
@@ -207,6 +269,19 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                                 bisect_right(line_starts, tokens[i].start()-1) + line_offset,
                                 "jvm", has_default=found_default,
                             ))
+            elif ann_name == "Value" and at(ann_idx + 1) == "(":
+                # Spring / Kotlin @Value("${KEY}") or @Value("\${KEY:default}") (ENV-051)
+                close_idx = find_closing_paren(ann_idx + 1)
+                if close_idx != -1:
+                    for j in range(ann_idx + 2, close_idx):
+                        if tokens[j].lastgroup == "string" and len(values[j]) >= 2:
+                            raw_val = values[j][1:-1]
+                            for m in re.finditer(r"(?:\\)?\$\{([A-Z][A-Z0-9_]*)(:|\})", raw_val):
+                                refs.append(EnvReference(
+                                    m.group(1), path,
+                                    bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                                    "jvm", has_default=(m.group(2) == ":"),
+                                ))
             continue
 
         if k >= 0 and is_literal(k):
@@ -217,10 +292,15 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
 
 
 def scan_literal_source(text: str, path: str, suffix: str) -> List[EnvReference]:
-    if suffix in (".erb",):
+    if suffix in (".erb", ".yaml_erb"):
+        scan_text = (
+            "\n".join("" if line.lstrip().startswith("#") else line for line in text.splitlines())
+            if suffix == ".yaml_erb"
+            else text
+        )
         refs = []
-        for m in re.finditer(r"<%(?![#%])(?:[-=])?([\s\S]*?)%>", text):
-            refs.extend(_scan_tokens(m.group(1), path, "ruby", text.count("\n", 0, m.start(1))))
+        for m in re.finditer(r"<%(?![#%])(?:[-=])?([\s\S]*?)%>", scan_text):
+            refs.extend(_scan_tokens(m.group(1), path, "ruby", scan_text.count("\n", 0, m.start(1))))
         return refs
     if suffix == ".php":
         refs = []
