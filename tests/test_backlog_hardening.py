@@ -513,5 +513,180 @@ class TestBacklogHardening(unittest.TestCase):
         self.assertTrue(refs["KOTLIN_DEF_KEY"].has_default)
         self.assertEqual([f for f in report.findings if f.severity == "error"], [])
 
+    def test_sec002_ignores_path_suffix_posix_paths(self) -> None:
+        """ENV-075: SEC002 ignores POSIX file paths on *_PATH sensitive variables."""
+        self.put(
+            ".env.example",
+            "GMAIL_CREDENTIALS_PATH=/app/config/gmail/credentials.json\n"
+            "GMAIL_TOKEN_PATH=/app/config/gmail/token.json\n"
+            "TLS_KEY_PATH=./certs/server-private-key.pem\n"
+            "API_TOKEN=xK9mP2vQ7nR4wL8zB3cF6jH1\n",
+        )
+        self.put(
+            "app.py",
+            'import os\n'
+            'os.getenv("GMAIL_CREDENTIALS_PATH", "")\n'
+            'os.getenv("GMAIL_TOKEN_PATH", "")\n'
+            'os.getenv("TLS_KEY_PATH", "")\n'
+            'os.getenv("API_TOKEN", "")\n',
+        )
+        report = run_audit(self.root)
+        sec_vars = {f.variable for f in report.findings if f.rule_id == "SEC002"}
+        self.assertNotIn("GMAIL_CREDENTIALS_PATH", sec_vars)
+        self.assertNotIn("GMAIL_TOKEN_PATH", sec_vars)
+        self.assertNotIn("TLS_KEY_PATH", sec_vars)
+        self.assertIn("API_TOKEN", sec_vars)
+
+    def test_spring_boot_application_yaml_placeholders(self) -> None:
+        """ENV-069: Detect ${UPPER_SNAKE[:default]} in Spring Boot application*.yml."""
+        self.put(
+            "src/main/resources/application.yml",
+            "# ${COMMENTED_OUT_VAR}\n"
+            "spring:\n"
+            "  datasource:\n"
+            "    url: ${SPRING_DB_URL}\n"
+            "    pool-size: ${DB_POOL_MAX_SIZE:20}\n",
+        )
+        self.put(
+            "src/main/resources/application-prod.yaml",
+            "app:\n"
+            "  backend: ${APP_VECTOR_STORE_BACKEND:pgvector}\n",
+        )
+        refs, _, _ = scan_repository(self.root)
+        by_name = {r.name: r for r in refs}
+        self.assertNotIn("COMMENTED_OUT_VAR", by_name)
+        self.assertIn("SPRING_DB_URL", by_name)
+        self.assertFalse(by_name["SPRING_DB_URL"].has_default)
+        self.assertTrue(by_name["DB_POOL_MAX_SIZE"].has_default)
+        self.assertTrue(by_name["APP_VECTOR_STORE_BACKEND"].has_default)
+
+    def test_docker_compose_variant_overlay_filenames(self) -> None:
+        """ENV-070: Scan docker-compose.yml-<variant> and compose.yaml-<variant> overlays."""
+        self.put("docker-compose.yml", "services:\n  app:\n    image: ${BASE_IMAGE}\n")
+        self.put("docker-compose.yml-nginx", "services:\n  web:\n    mem_limit: ${MEM_LIMIT_NGINX:-256m}\n")
+        self.put("compose.yaml-worker", "services:\n  worker:\n    replicas: ${WORKER_REPLICAS}\n")
+        refs, count, _ = scan_repository(self.root)
+        self.assertEqual(count, 3)
+        by_name = {r.name: r for r in refs}
+        self.assertFalse(by_name["BASE_IMAGE"].has_default)
+        self.assertTrue(by_name["MEM_LIMIT_NGINX"].has_default)
+        self.assertFalse(by_name["WORKER_REPLICAS"].has_default)
+
+    def test_elixir_release_shell_eex_templates(self) -> None:
+        """ENV-072: Scan Elixir/Phoenix rel/*.sh.eex mix release shell templates."""
+        self.put(
+            "rel/env.sh.eex",
+            "#!/bin/sh\n"
+            "# ${IGNORED_EEX_COMMENT}\n"
+            "export RELEASE_DISTRIBUTION=${RELEASE_DISTRIBUTION:-name}\n"
+            "export PHX_HOST=${PHX_HOST}\n",
+        )
+        refs, count, _ = scan_repository(self.root)
+        self.assertEqual(count, 1)
+        by_name = {r.name: r for r in refs}
+        self.assertNotIn("IGNORED_EEX_COMMENT", by_name)
+        self.assertTrue(by_name["RELEASE_DISTRIBUTION"].has_default)
+        self.assertFalse(by_name["PHX_HOST"].has_default)
+
+    def test_java_static_final_kotlin_const_fromenv_and_logback_xml(self) -> None:
+        """ENV-031 & ENV-071: Java static final String, Kotlin const val + fromEnv(), and logback*.xml."""
+        self.put(
+            "src/Config.java",
+            'class Config {\n'
+            '    private static final String API_KEY_ENV = "JAVA_STATIC_API_KEY";\n'
+            '    String key() { return System.getenv(API_KEY_ENV); }\n'
+            '}\n',
+        )
+        self.put(
+            "src/StandaloneServer.kt",
+            'private const val SERVER_PORT = "SERVER_PORT"\n'
+            'private const val JSON_CONFIG: String = "JSON_CONFIG"\n'
+            'private fun String.fromEnv(): String? = System.getenv(this)\n'
+            'fun main() {\n'
+            '    val port = SERVER_PORT.fromEnv() ?: "8080"\n'
+            '    val cfg = JSON_CONFIG.fromEnv()\n'
+            '}\n',
+        )
+        self.put(
+            "src/main/resources/logback-standalone.xml",
+            '<configuration>\n'
+            '  <!-- ${XML_COMMENT_VAR} -->\n'
+            '  <root level="${LOG_LEVEL:-INFO}"/>\n'
+            '  <property name="APP" value="${LOG_APP_NAME}"/>\n'
+            '</configuration>\n',
+        )
+        refs, _, _ = scan_repository(self.root)
+        by_name = {r.name: r for r in refs}
+        self.assertIn("JAVA_STATIC_API_KEY", by_name)
+        self.assertFalse(by_name["JAVA_STATIC_API_KEY"].has_default)
+        self.assertIn("SERVER_PORT", by_name)
+        self.assertTrue(by_name["SERVER_PORT"].has_default)
+        self.assertIn("JSON_CONFIG", by_name)
+        self.assertFalse(by_name["JSON_CONFIG"].has_default)
+        self.assertNotIn("XML_COMMENT_VAR", by_name)
+        self.assertTrue(by_name["LOG_LEVEL"].has_default)
+        self.assertFalse(by_name["LOG_APP_NAME"].has_default)
+
+    def test_rust_envfilter_and_hashmap_closure_helper_indirection(self) -> None:
+        """ENV-035, ENV-062 & ENV-074: Rust EnvFilter::try_from_env, env::vars() HashMap, closures, and helpers."""
+        self.put(
+            "src/main.rs",
+            'use std::collections::HashMap;\n'
+            'use tracing_subscriber::EnvFilter;\n'
+            'fn read_setting(key: &str) -> Option<String> {\n'
+            '    std::env::var(key).ok()\n'
+            '}\n'
+            'fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str, def: bool) -> bool {\n'
+            '    lookup(key).map(|v| v == "1").unwrap_or(def)\n'
+            '}\n'
+            'fn main() {\n'
+            '    let _f1 = EnvFilter::try_from_env("CUSTOM_LOG_FILTER").unwrap_or_else(|_| EnvFilter::new("info"));\n'
+            '    let _f2 = EnvFilter::from_env("REQUIRED_LOG_FILTER");\n'
+            '    let env: HashMap<String, String> = std::env::vars().collect();\n'
+            '    let get = |k: &str| env.get(k).cloned();\n'
+            '    let _a = get("CLOSURE_ENV_KEY").unwrap_or_default();\n'
+            '    let _b = env.get("MAP_DIRECT_KEY");\n'
+            '    let _c = read_setting("HELPER_FN_KEY");\n'
+            '    let _d = flag(&get, "FLAG_CLOSURE_KEY", false);\n'
+            '}\n',
+        )
+        refs, _, _ = scan_repository(self.root)
+        by_name = {r.name: r for r in refs}
+        self.assertTrue(by_name["CUSTOM_LOG_FILTER"].has_default)
+        self.assertFalse(by_name["REQUIRED_LOG_FILTER"].has_default)
+        self.assertTrue(by_name["CLOSURE_ENV_KEY"].has_default)
+        self.assertIn("MAP_DIRECT_KEY", by_name)
+        self.assertIn("HELPER_FN_KEY", by_name)
+        self.assertTrue(by_name["FLAG_CLOSURE_KEY"].has_default)
+
+    def test_python_custom_env_wrapper_helpers_same_and_cross_file(self) -> None:
+        """ENV-013 & ENV-073: Python custom env wrapper helpers (same-file and imported cross-file)."""
+        self.put(
+            "core/config.py",
+            'import os\n'
+            'def env_int(name: str, default: int = 10) -> int:\n'
+            '    return int(os.getenv(name, str(default)))\n'
+            'def env_list(name: str) -> list[str]:\n'
+            '    raw = os.getenv(name, "")\n'
+            '    return [x.strip() for x in raw.split(",") if x.strip()]\n'
+            'def get_bool_from_env(name: str, default: bool = False) -> bool:\n'
+            '    return os.environ.get(name, str(default)).lower() == "true"\n'
+            'ICS_MAX_EVENTS = env_int("ICS_MAX_EVENTS", 500)\n'
+            'DEBUG_MODE = get_bool_from_env("PAPERLESS_DEBUG", False)\n',
+        )
+        self.put(
+            "core/destinations.py",
+            'from core.config import env_list\n'
+            'ALLOWED = env_list("NOTIFICATION_DESTINATION_ALLOWED_HOSTS")\n',
+        )
+        refs, _, _ = scan_repository(self.root)
+        by_name = {r.name: r for r in refs}
+        self.assertIn("ICS_MAX_EVENTS", by_name)
+        self.assertTrue(by_name["ICS_MAX_EVENTS"].has_default)
+        self.assertIn("PAPERLESS_DEBUG", by_name)
+        self.assertTrue(by_name["PAPERLESS_DEBUG"].has_default)
+        self.assertIn("NOTIFICATION_DESTINATION_ALLOWED_HOSTS", by_name)
+        self.assertTrue(by_name["NOTIFICATION_DESTINATION_ALLOWED_HOSTS"].has_default)
+
 if __name__ == "__main__":
     unittest.main()

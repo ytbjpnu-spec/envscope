@@ -121,6 +121,39 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
             return ruby_consts[values[i]]
         return None
 
+    jvm_consts: dict[str, str] = {}
+    jvm_string_env_exts: set[str] = set()
+    if lang == "jvm":
+        for idx in range(n - 3):
+            # Kotlin: const val NAME [: String] = "KEY" (ENV-071)
+            if values[idx] == "const" and at(idx + 1) == "val" and tokens[idx + 2].lastgroup == "word":
+                cname = values[idx + 2]
+                eq_idx = idx + 3
+                if at(eq_idx) == ":" and at(eq_idx + 1) == "String":
+                    eq_idx += 2
+                if at(eq_idx) == "=" and is_literal(eq_idx + 1):
+                    jvm_consts[cname] = values[eq_idx + 1][1:-1]
+            # Java: [static final | final static] String NAME = "KEY" (ENV-031)
+            elif ((values[idx] == "static" and at(idx + 1) == "final")
+                    or (values[idx] == "final" and at(idx + 1) == "static")):
+                if at(idx + 2) == "String" and idx + 5 < n and tokens[idx + 3].lastgroup == "word" and at(idx + 4) == "=" and is_literal(idx + 5):
+                    jvm_consts[values[idx + 3]] = values[idx + 5][1:-1]
+            # Kotlin extension helper: fun String.<name>() ... System.getenv(this) (ENV-071)
+            elif values[idx] == "fun" and at(idx + 1) == "String" and at(idx + 2) == "." and idx + 4 < n and tokens[idx + 3].lastgroup == "word" and at(idx + 4) == "(":
+                ext_name = values[idx + 3]
+                window = values[idx + 4:min(n, idx + 30)]
+                for w_i in range(len(window) - 5):
+                    if window[w_i:w_i + 6] == ["System", ".", "getenv", "(", "this", ")"]:
+                        jvm_string_env_exts.add(ext_name)
+                        break
+
+    def resolve_jvm_key(i: int) -> str | None:
+        if is_literal(i):
+            return values[i][1:-1]
+        if i < n and values[i] in jvm_consts:
+            return jvm_consts[values[i]]
+        return None
+
     def find_closing_paren(open_idx: int) -> int:
         depth = 0
         for idx in range(open_idx, n):
@@ -218,12 +251,23 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
             if at(i+1) == "[" and is_literal(i+2) and at(i+3) == "]":
                 k = i+2
                 has_default = at(i+4) in ("??", "?:")
+        elif lang == "jvm" and jvm_string_env_exts and at(i+1) == "." and at(i+2) in jvm_string_env_exts and at(i+3) == "(":
+            resolved_jvm = resolve_jvm_key(i)
+            if resolved_jvm is not None:
+                close_idx = find_closing_paren(i+3)
+                has_default = close_idx != -1 and at(close_idx + 1) in ("||", "?:")
+                refs.append(EnvReference(
+                    resolved_jvm, path,
+                    bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                    "jvm", has_default=has_default,
+                ))
+                continue
         elif lang in ("elixir", "jvm") and token == "System" and at(i+1) == ".":
             methods = ("get_env", "fetch_env!") if lang == "elixir" else ("getenv",)
-            if at(i+2) in methods and at(i+3) == "(" and is_literal(i+4):
-                if at(i+5) not in (",", ")"):
+            if at(i+2) in methods and at(i+3) == "(":
+                resolved_key = resolve_jvm_key(i+4) if lang == "jvm" else (values[i+4][1:-1] if is_literal(i+4) else None)
+                if resolved_key is None or at(i+5) not in (",", ")"):
                     continue
-                k = i+4
                 if lang == "elixir":
                     if at(i+5) == ",":
                         has_default = True
@@ -232,6 +276,12 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                         has_default = at(i+7) not in ("raise", "throw", "exit")
                 else:
                     has_default = at(i+5) == ")" and at(i+6) in ("||", "?:")
+                refs.append(EnvReference(
+                    resolved_key, path,
+                    bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                    lang, has_default=has_default,
+                ))
+                continue
         elif lang == "jvm" and token == "@":
             # MicroProfile / Quarkus @ConfigProperty / @ConfigMapping (ENV-041)
             ann_idx = i + 1

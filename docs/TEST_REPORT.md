@@ -41,3 +41,8 @@
 - Local `PYTHONPATH=src python3 -m unittest discover -s tests -v`: 55/55 passed (49 existing + 6 new test methods in `tests/test_backlog_hardening.py` covering `ENV-047`, `ENV-048`, `ENV-049`, `ENV-051`, `ENV-052`, `ENV-060`, `ENV-061`, `ENV-063`, `ENV-064`, `ENV-065`, `ENV-067`, `ENV-068`).
 - CLI smoke (`--version`, `scan --exclude-tests --exclude-ci --format json`, `check --exclude-tests --exclude-ci`): all passed.
 - No network calls are needed by scanner tests. CI has not run on this unreleased local commit.
+
+## 2026-12-19 Local Verification (Unreleased)
+- Command: `PYTHONPATH=src python3 -m unittest discover -s tests -v`
+- Result: 62/62 tests passed (including 7 new regression tests covering Python custom env helpers, Java/Kotlin constant & `fromEnv()` indirection, Logback XML, Rust `EnvFilter` & HashMap/closure/helper indirection, Spring Boot YAML, Compose variant overlays, Elixir `*.sh.eex`, and `SEC002` `*_PATH` exemption).
+- CLI smoke test: `envscope --version` (`0.2.0`) and self-scan (`15 files, 0 vars`) passed.

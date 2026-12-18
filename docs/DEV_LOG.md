@@ -56,3 +56,11 @@
   - Added Go same-file and cross-package `const` string indirection for `os.Getenv`/`os.LookupEnv` (`ENV-060`), Go runtime built-ins (`GORACE`, `GODEBUG`, `GOMAXPROCS`, `GOWORK`, etc.) and Go test helper package exclusions (`testchild`, `testutil`, `proxytest`, etc.) (`ENV-061`), plus Erlang/C/C++ built-ins (`ERL_FLAGS`, `CC`, `CXX`, `CPATH`) (`ENV-064`).
   - Added Nginx/envsubst `*.template` scanning (`ENV-051`).
 - Added 6 regression test methods in `tests/test_backlog_hardening.py` (55/55 local `unittest` passing).
+
+## 2026-12-19 — Multi-Language Wrappers, Config Overlays & SEC002 Path Hygiene
+- Added Python custom env-wrapper AST tracking (same-file and imported repo-level `*env*` helpers such as `env_list`, `env_int`, `get_bool_from_env`).
+- Added Java `static final String` and Kotlin `const val` constant resolution for `System.getenv(...)`, Kotlin `String.fromEnv()` extension wrapper detection, and `logback*.xml` `${VAR:-default}` scanning.
+- Added Rust `tracing_subscriber::EnvFilter::try_from_env`/`from_env` detection plus same-file `std::env::vars()` HashMap, lookup closure, and helper function indirection.
+- Added Spring Boot `application*.yml`/`bootstrap*.yml` placeholder scanning, `docker-compose.yml-<variant>` / `compose.yaml-<variant>` overlay discovery, and Elixir `*.sh.eex` release template scanning.
+- Extended `SEC002` file-path exemption to `*_PATH` POSIX paths alongside `*_FILE`.
+- Expanded local regression suite to 62 passing unit tests.

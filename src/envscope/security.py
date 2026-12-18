@@ -190,8 +190,8 @@ def audit_template_secrets(
             (entry.name in rule_map and rule_map[entry.name].secret)
             or is_sensitive_var_name(entry.name)
         )
-        is_secret_file_path = entry.name.upper().endswith("_FILE") and (
-            val.startswith(("/", "./", "../")) or "/" in val
+        is_secret_file_path = entry.name.upper().endswith(("_FILE", "_PATH")) and (
+            val.startswith(("/", "./", "../", "~/")) or "/" in val
         )
         if is_secret_var and not is_secret_file_path and not _looks_like_placeholder(val):
             # High-entropy or non-trivial literal value inside a tracked template file

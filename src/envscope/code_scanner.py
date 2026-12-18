@@ -311,7 +311,56 @@ def _is_optional_python_context(node: ast.AST, parent_map: Dict[ast.AST, ast.AST
     return False
 
 
-def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
+_PY_GENERIC_HELPER_NAMES = {"get", "open", "read", "load", "parse", "run", "call", "fetch", "lookup", "main"}
+
+
+def _extract_python_env_helpers(text: str) -> Dict[str, Tuple[int, bool]]:
+    """Return {func_name: (key_arg_idx, body_has_default)} for functions delegating a param to os.getenv/os.environ."""
+    helpers: Dict[str, Tuple[int, bool]] = {}
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return helpers
+    for stmt in tree.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        pos_args = [a.arg for a in stmt.args.posonlyargs] + [a.arg for a in stmt.args.args]
+        if not pos_args:
+            continue
+        # Detect if the function defines a default parameter (e.g. default=None / default=...)
+        has_default_param = bool(stmt.args.defaults) or any(d is not None for d in stmt.args.kw_defaults)
+        for inner in ast.walk(stmt):
+            if isinstance(inner, ast.Call) and inner.args:
+                fn = inner.func
+                is_get = (
+                    isinstance(fn, ast.Attribute)
+                    and (
+                        (fn.attr == "getenv" and isinstance(fn.value, ast.Name) and fn.value.id == "os")
+                        or (fn.attr in ("get", "setdefault", "pop") and _is_os_environ_expr(fn.value))
+                    )
+                )
+                if is_get and isinstance(inner.args[0], ast.Name) and inner.args[0].id in pos_args:
+                    key_idx = pos_args.index(inner.args[0].id)
+                    body_default = (
+                        len(inner.args) >= 2
+                        or any(kw.arg == "default" for kw in inner.keywords)
+                        or has_default_param
+                    )
+                    helpers[stmt.name] = (key_idx, body_default)
+                    break
+            elif isinstance(inner, ast.Subscript) and _is_os_environ_expr(inner.value):
+                if isinstance(inner.slice, ast.Name) and inner.slice.id in pos_args:
+                    key_idx = pos_args.index(inner.slice.id)
+                    helpers[stmt.name] = (key_idx, has_default_param)
+                    break
+    return helpers
+
+
+def scan_python_source(
+    text: str,
+    file_path: str,
+    repo_py_env_helpers: Dict[str, Tuple[int, bool]] | None = None,
+) -> List[EnvReference]:
     """Extract environment variable references from Python source using AST."""
     refs: List[EnvReference] = []
     try:
@@ -424,6 +473,18 @@ def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
     decouple_modules -= shadowed
     decouple_functions -= shadowed
 
+    # Same-file & imported repo-level Python env wrapper helpers (ENV-013, ENV-073)
+    local_env_helpers = _extract_python_env_helpers(text)
+    imported_env_helpers: Dict[str, Tuple[int, bool]] = {}
+    if repo_py_env_helpers:
+        for imp_node in ast.walk(tree):
+            if isinstance(imp_node, ast.ImportFrom):
+                for alias in imp_node.names:
+                    if alias.name in repo_py_env_helpers:
+                        imported_env_helpers[alias.asname or alias.name] = repo_py_env_helpers[alias.name]
+    active_py_helpers: Dict[str, Tuple[int, bool]] = dict(imported_env_helpers)
+    active_py_helpers.update(local_env_helpers)
+
     for node in ast.walk(tree):
         # 1. Pydantic BaseSettings subclasses
         if isinstance(node, ast.ClassDef) and _is_pydantic_base_settings(node):
@@ -513,6 +574,35 @@ def scan_python_source(text: str, file_path: str) -> List[EnvReference]:
                                 default_value=default_val,
                             )
                         )
+            elif active_py_helpers or repo_py_env_helpers:
+                helper_spec: Tuple[int, bool] | None = None
+                if isinstance(func, ast.Name) and func.id in active_py_helpers:
+                    helper_spec = active_py_helpers[func.id]
+                elif isinstance(func, ast.Attribute) and repo_py_env_helpers and func.attr in repo_py_env_helpers:
+                    helper_spec = repo_py_env_helpers[func.attr]
+                if helper_spec is not None:
+                    key_idx, helper_has_default = helper_spec
+                    if key_idx < len(node.args):
+                        keys = _resolve_key_expr(
+                            node.args[key_idx], const_strings, const_dicts, _enclosing_locals(node)
+                        )
+                        if keys:
+                            call_has_default = (
+                                helper_has_default
+                                or len(node.args) > key_idx + 1
+                                or any(kw.arg == "default" for kw in node.keywords)
+                            )
+                            for key in keys:
+                                if re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", key):
+                                    refs.append(
+                                        EnvReference(
+                                            name=key,
+                                            file_path=file_path,
+                                            line=getattr(node, "lineno", 1),
+                                            source_kind="python",
+                                            has_default=call_has_default,
+                                        )
+                                    )
 
         # 3. os.environ["KEY"] or environ["KEY"] or env_alias["KEY"]
         elif isinstance(node, ast.Subscript):
@@ -715,11 +805,116 @@ _RUST_OPTIONAL_CHAIN_RE = re.compile(
 _RUST_OPTION_ENV_RE = re.compile(r'\boption_env!\(\s*"([A-Z][A-Z0-9_]{1,})"\s*\)')
 _RUST_ENV_MACRO_RE = re.compile(r'(?<!option_)\benv!\(\s*"([A-Z][A-Z0-9_]{1,})"\s*\)')
 _RUST_ENV_VAR_RE = re.compile(r'\benv::(?:var|var_os)\(\s*"([A-Z][A-Z0-9_]{1,})"\s*\)')
+_RUST_ENV_FILTER_RE = re.compile(r'\bEnvFilter::(?:try_)?from_env\(\s*"([A-Z][A-Z0-9_]{1,})"\s*\)')
+_RUST_CLOSURE_ENV_RE = re.compile(
+    r"\blet\s+([a-z_][a-z0-9_]*)\s*=\s*\|\s*([a-z_][a-z0-9_]*)(?:\s*:[^|]*)?\|\s*([^;\n]+)"
+)
+_RUST_FN_START_RE = re.compile(
+    r"\bfn\s+([a-z_][a-z0-9_]*)\s*(?:<[^>]*>)?\s*\("
+)
+
+
+def _split_top_level_commas(s: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    cur: List[str] = []
+    for ch in s:
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]>":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def _find_rust_env_maps_and_wrappers(text: str) -> Tuple[Set[str], Set[str], Dict[str, int]]:
+    """Find Rust env::vars()-derived map names, env-lookup closures, and same-file fn wrappers (ENV-035, ENV-062)."""
+    env_maps: Set[str] = set()
+    env_closures: Set[str] = set()
+    env_fns: Dict[str, int] = {}
+
+    # Detect HashMap/BTreeMap populated from env::vars() or vars.into_iter() in a file mentioning env::vars()
+    has_env_vars = "env::vars(" in text or "env::vars_os(" in text
+    if has_env_vars:
+        for m in re.finditer(r"\blet\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*(?::[^=]+)?=\s*([^;]+);", text, re.S):
+            var_name, rhs = m.group(1), m.group(2)
+            if "env::vars" in rhs or ("vars" in rhs and ".into_iter(" in rhs and ".collect(" in rhs):
+                env_maps.add(var_name)
+
+    # Detect local env lookup closures: let get = |k: &str| env.get(k)... or let lookup = |k| env::var(k)...
+    for m in _RUST_CLOSURE_ENV_RE.finditer(text):
+        cname, param, body = m.group(1), m.group(2), m.group(3)
+        if re.search(rf"\benv::(?:var|var_os)\(\s*{re.escape(param)}\b", body):
+            env_closures.add(cname)
+        elif any(re.search(rf"\b{re.escape(mp)}\.get\(\s*{re.escape(param)}\b", body) for mp in env_maps):
+            env_closures.add(cname)
+
+    # Detect same-file helper functions delegating a &str param to env::var(param) or a closure param
+    for m in _RUST_FN_START_RE.finditer(text):
+        fname = m.group(1)
+        open_p = m.end() - 1
+        depth = 0
+        close_p = -1
+        for pos in range(open_p, min(len(text), open_p + 500)):
+            if text[pos] == "(":
+                depth += 1
+            elif text[pos] == ")":
+                depth -= 1
+                if depth == 0:
+                    close_p = pos
+                    break
+        if close_p == -1:
+            continue
+        params_raw = text[open_p + 1:close_p]
+        param_names: List[str] = []
+        for p in _split_top_level_commas(params_raw):
+            if not p or p in ("self", "&self", "&mut self"):
+                continue
+            pname = p.split(":")[0].strip().lstrip("mut ").strip()
+            if pname:
+                param_names.append(pname)
+        if not param_names:
+            continue
+        brace_pos = text.find("{", close_p)
+        if brace_pos == -1 or brace_pos - close_p > 200:
+            continue
+        # Scan a bounded window of the function body
+        body_win = text[brace_pos:brace_pos + 1500]
+        for idx, pname in enumerate(param_names):
+            if re.search(rf"\benv::(?:var|var_os)\(\s*{re.escape(pname)}\b", body_win):
+                env_fns[fname] = idx
+                break
+            if any(re.search(rf"\b{re.escape(cn)}\(\s*{re.escape(pname)}\b", body_win) for cn in env_closures):
+                env_fns[fname] = idx
+                break
+        # Also detect helper taking a lookup closure parameter: fn flag(lookup: &impl Fn(&str)..., key: &str, ...)
+        if fname not in env_fns and len(param_names) >= 2 and ("Fn(" in params_raw or "FnMut(" in params_raw):
+            for idx, pname in enumerate(param_names):
+                if idx > 0 and re.search(rf"\b{re.escape(param_names[0])}\(\s*{re.escape(pname)}\b", body_win):
+                    env_fns[fname] = idx
+                    break
+
+    return env_maps, env_closures, env_fns
 
 
 def _scan_rust(text: str, file_path: str) -> List[EnvReference]:
     refs: List[EnvReference] = []
     lines = text.splitlines()
+    env_maps, env_closures, env_fns = _find_rust_env_maps_and_wrappers(text)
+    map_pats = [re.compile(rf'\b{re.escape(mp)}\.get\(\s*"([A-Z][A-Z0-9_]{{1,}})"\s*\)') for mp in sorted(env_maps)]
+    closure_pats = [re.compile(rf'\b{re.escape(cn)}\(\s*"([A-Z][A-Z0-9_]{{1,}})"\s*\)') for cn in sorted(env_closures)]
+    fn_pats = [
+        (re.compile(rf'\b{re.escape(fn)}\(([^)]+)\)'), key_idx)
+        for fn, key_idx in sorted(env_fns.items())
+    ]
+
+    seen: Set[Tuple[str, int]] = set()
     for idx, line in enumerate(lines):
         line_no = idx + 1
         stripped = line.lstrip()
@@ -727,18 +922,42 @@ def _scan_rust(text: str, file_path: str) -> List[EnvReference]:
             continue
         next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
         for m in _RUST_OPTION_ENV_RE.finditer(line):
+            seen.add((m.group(1), line_no))
             refs.append(EnvReference(name=m.group(1), file_path=file_path, line=line_no, source_kind="rust", has_default=True))
         for m in _RUST_ENV_MACRO_RE.finditer(line):
+            seen.add((m.group(1), line_no))
             refs.append(EnvReference(name=m.group(1), file_path=file_path, line=line_no, source_kind="rust", has_default=False))
-        for m in _RUST_ENV_VAR_RE.finditer(line):
-            tail = line[m.end():]
-            before = line[:m.start()]
-            has_default = (
-                bool(_RUST_OPTIONAL_CHAIN_RE.match(tail))
-                or (not tail.strip() and bool(_RUST_OPTIONAL_CHAIN_RE.match(next_line)))
-                or bool(re.search(r"\bif\s+let\s+(?:Ok|Some)\s*\(", before))
-            )
-            refs.append(EnvReference(name=m.group(1), file_path=file_path, line=line_no, source_kind="rust", has_default=has_default))
+        for pat in (_RUST_ENV_VAR_RE, _RUST_ENV_FILTER_RE):
+            for m in pat.finditer(line):
+                tail = line[m.end():]
+                before = line[:m.start()]
+                has_default = (
+                    bool(_RUST_OPTIONAL_CHAIN_RE.match(tail))
+                    or (not tail.strip() and bool(_RUST_OPTIONAL_CHAIN_RE.match(next_line)))
+                    or bool(re.search(r"\bif\s+let\s+(?:Ok|Some)\s*\(", before))
+                )
+                seen.add((m.group(1), line_no))
+                refs.append(EnvReference(name=m.group(1), file_path=file_path, line=line_no, source_kind="rust", has_default=has_default))
+        for pat in map_pats + closure_pats:
+            for m in pat.finditer(line):
+                key = m.group(1)
+                if (key, line_no) in seen:
+                    continue
+                tail = line[m.end():]
+                has_default = bool(_RUST_OPTIONAL_CHAIN_RE.match(tail)) or (not tail.strip() and bool(_RUST_OPTIONAL_CHAIN_RE.match(next_line)))
+                seen.add((key, line_no))
+                refs.append(EnvReference(name=key, file_path=file_path, line=line_no, source_kind="rust", has_default=has_default))
+        for fpat, key_idx in fn_pats:
+            if stripped.startswith("fn ") or stripped.startswith("pub fn "):
+                continue
+            for m in fpat.finditer(line):
+                args = [a.strip() for a in m.group(1).split(",")]
+                if key_idx < len(args):
+                    lit_m = re.fullmatch(r'"([A-Z][A-Z0-9_]{1,})"', args[key_idx])
+                    if lit_m and (lit_m.group(1), line_no) not in seen:
+                        has_default = len(args) > key_idx + 1
+                        seen.add((lit_m.group(1), line_no))
+                        refs.append(EnvReference(name=lit_m.group(1), file_path=file_path, line=line_no, source_kind="rust", has_default=has_default))
     return refs
 
 
@@ -844,7 +1063,58 @@ def _scan_docker(text: str, file_path: str) -> List[EnvReference]:
     return refs
 
 
-def scan_file(path: Path, rel_root: Path, include_builtins: bool = False, repo_go_consts: Dict[Tuple[str, str], str] | None = None) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
+def _is_compose_filename(name_lower: str) -> bool:
+    return "compose" in name_lower and (
+        name_lower.endswith((".yml", ".yaml"))
+        or ".yml-" in name_lower
+        or ".yaml-" in name_lower
+    )
+
+
+def _scan_compose_yaml(text: str, rel_path: str) -> List[EnvReference]:
+    refs: List[EnvReference] = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        for match in COMPOSE_VAR_PATTERN.finditer(line):
+            if match.start() and line[match.start()-1] == "$":
+                continue
+            key = match.group(1)
+            default = match.group(0)[2+len(key):].startswith((":-", "-"))
+            refs.append(EnvReference(key, rel_path, line_no, "docker", has_default=default))
+    return refs
+
+
+def _scan_spring_yaml(text: str, rel_path: str) -> List[EnvReference]:
+    """Scan Spring Boot application*.yml / bootstrap*.yml for ${UPPER_SNAKE[:default]} (ENV-069)."""
+    refs: List[EnvReference] = []
+    pat = re.compile(r"(?<!\\)\$\{([A-Z][A-Z0-9_]+)(:|\})")
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        for m in pat.finditer(line):
+            refs.append(EnvReference(m.group(1), rel_path, line_no, "spring_yaml", has_default=(m.group(2) == ":")))
+    return refs
+
+
+def _scan_logback_xml(text: str, rel_path: str) -> List[EnvReference]:
+    """Scan Logback XML files for ${UPPER_SNAKE[:-default]} placeholders (ENV-071)."""
+    refs: List[EnvReference] = []
+    cleaned = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    pat = re.compile(r"\$\{([A-Z][A-Z0-9_]+)(?:(:-)[^}]*)?\}")
+    for line_no, line in enumerate(cleaned.splitlines(), 1):
+        for m in pat.finditer(line):
+            refs.append(EnvReference(m.group(1), rel_path, line_no, "logback_xml", has_default=bool(m.group(2))))
+    return refs
+
+
+def scan_file(
+    path: Path,
+    rel_root: Path,
+    include_builtins: bool = False,
+    repo_go_consts: Dict[Tuple[str, str], str] | None = None,
+    repo_py_env_helpers: Dict[str, Tuple[int, bool]] | None = None,
+) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
     """Scan a single source or config file and return (references, inline_ignores)."""
     rel_path = str(path.relative_to(rel_root))
     name_lower = path.name.lower()
@@ -858,7 +1128,7 @@ def scan_file(path: Path, rel_root: Path, include_builtins: bool = False, repo_g
     ignores = extract_inline_ignores(text)
 
     if suffix == ".py":
-        return scan_python_source(text, rel_path), ignores
+        return scan_python_source(text, rel_path, repo_py_env_helpers=repo_py_env_helpers), ignores
     if suffix in (".js", ".jsx", ".mjs", ".cjs"):
         return _scan_js_ts(text, rel_path, "javascript", include_builtins), ignores
     if suffix in (".ts", ".tsx", ".mts", ".cts"):
@@ -873,29 +1143,22 @@ def scan_file(path: Path, rel_root: Path, include_builtins: bool = False, repo_g
         return _scan_rust(text, rel_path) + scan_clap_attributes(text, rel_path), ignores
     if suffix == ".template":
         return _scan_template(text, rel_path), ignores
-    if suffix in (".sh", ".bash", ".zsh"):
+    if suffix in (".sh", ".bash", ".zsh") or name_lower.endswith(".sh.eex"):
         return _scan_shell(text, rel_path), ignores
     if name_lower == "dockerfile" or name_lower.startswith("dockerfile."):
         return _scan_docker(text, rel_path), ignores
+    if name_lower.startswith("logback") and suffix == ".xml":
+        return _scan_logback_xml(text, rel_path), ignores
+    if _is_compose_filename(name_lower):
+        return _scan_compose_yaml(text, rel_path), ignores
     if suffix in (".yml", ".yaml"):
         norm = rel_path.replace("\\", "/")
         if norm.startswith(".github/workflows/"):
             return _scan_regex_lines(text, rel_path, [GHA_ENV_PATTERN], "github_actions"), ignores
-        if "compose" in name_lower:
-            refs = []
-            for line_no, line in enumerate(text.splitlines(), 1):
-                if line.lstrip().startswith("#"):
-                    continue
-                for match in COMPOSE_VAR_PATTERN.finditer(line):
-                    if match.start() and line[match.start()-1] == "$":
-                        continue
-                    key = match.group(1)
-                    default = match.group(0)[2+len(key):].startswith((":-", "-"))
-                    refs.append(EnvReference(key, rel_path, line_no, "docker", has_default=default))
-            return refs, ignores
         k8s_refs = _scan_k8s_yaml(text, rel_path)
+        spring_refs = _scan_spring_yaml(text, rel_path) if name_lower.startswith(("application", "bootstrap")) else []
         from envscope.literal_scanner import scan_literal_source
-        return k8s_refs + scan_literal_source(text, rel_path, ".yaml_erb"), ignores
+        return k8s_refs + spring_refs + scan_literal_source(text, rel_path, ".yaml_erb"), ignores
 
     return [], ignores
 
@@ -917,23 +1180,30 @@ def scan_repository(
     ignores_by_file: Dict[str, Dict[int, Set[str]]] = {}
     scanned_count = 0
     repo_go_consts: Dict[Tuple[str, str], str] = {}
+    repo_py_env_helpers: Dict[str, Tuple[int, bool]] = {}
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded)
         for filename in sorted(filenames):
-            if not filename.lower().endswith(".go"):
+            fl = filename.lower()
+            if not (fl.endswith(".go") or fl.endswith(".py")):
                 continue
             fp = Path(dirpath) / filename
             if fp.is_symlink():
                 continue
             try:
-                go_text = fp.read_text(encoding="utf-8", errors="replace")
+                src_text = fp.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            pkg_name, file_consts = _extract_go_file_constants(go_text)
-            if pkg_name:
-                for cname, cval in file_consts.items():
-                    repo_go_consts.setdefault((pkg_name, cname), cval)
+            if fl.endswith(".go"):
+                pkg_name, file_consts = _extract_go_file_constants(src_text)
+                if pkg_name:
+                    for cname, cval in file_consts.items():
+                        repo_go_consts.setdefault((pkg_name, cname), cval)
+            elif fl.endswith(".py"):
+                for hname, hspec in _extract_python_env_helpers(src_text).items():
+                    if "env" in hname.lower() and hname.lower() not in _PY_GENERIC_HELPER_NAMES:
+                        repo_py_env_helpers.setdefault(hname, hspec)
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded)
@@ -970,12 +1240,21 @@ def scan_repository(
                 )
                 or name_lower == "dockerfile"
                 or name_lower.startswith("dockerfile.")
+                or _is_compose_filename(name_lower)
+                or name_lower.endswith(".sh.eex")
+                or (name_lower.startswith("logback") and suffix == ".xml")
             )
             if not is_supported:
                 continue
             if exclude_tests and is_test_path(file_path.relative_to(root)):
                 continue
-            refs, file_ignores = scan_file(file_path, root, include_builtins=include_builtins, repo_go_consts=repo_go_consts)
+            refs, file_ignores = scan_file(
+                file_path,
+                root,
+                include_builtins=include_builtins,
+                repo_go_consts=repo_go_consts,
+                repo_py_env_helpers=repo_py_env_helpers,
+            )
             scanned_count += 1
             if file_ignores:
                 rel_path = str(file_path.relative_to(root))
