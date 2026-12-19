@@ -125,7 +125,8 @@ class TestBacklogHardening(unittest.TestCase):
         self.assertTrue(refs["NEG_GUARD_OPT"].has_default)
         self.assertTrue(refs["AND_GUARD_OPT"].has_default)
         self.assertTrue(refs["OR_FALLBACK_OPT"].has_default)
-        self.assertFalse(refs["BARE_GET_REQ"].has_default)
+        # ENV-057: 1-arg os.environ.get()/os.getenv() returns None without raising
+        self.assertTrue(refs["BARE_GET_REQ"].has_default)
         self.assertFalse(refs["SUBSCRIPT_REQ"].has_default)
 
     def test_php_one_arg_env_and_coalesce_elvis_fallbacks(self) -> None:
@@ -687,6 +688,236 @@ class TestBacklogHardening(unittest.TestCase):
         self.assertTrue(by_name["PAPERLESS_DEBUG"].has_default)
         self.assertIn("NOTIFICATION_DESTINATION_ALLOWED_HOSTS", by_name)
         self.assertTrue(by_name["NOTIFICATION_DESTINATION_ALLOWED_HOSTS"].has_default)
+
+
+    def test_python_one_arg_getenv_and_environ_get_optional(self) -> None:
+        """ENV-057: 1-arg os.getenv and os.environ.get are optional (has_default=True), while os.environ[] stays required."""
+        code = (
+            "import os\n"
+            'a = os.getenv("OPT_GETENV")\n'
+            'b = os.environ.get("OPT_ENVIRON_GET")\n'
+            'c = os.environ["REQ_SUBSCRIPT"]\n'
+        )
+        refs = {r.name: r for r in scan_python_source(code, "app.py")}
+        self.assertTrue(refs["OPT_GETENV"].has_default)
+        self.assertTrue(refs["OPT_ENVIRON_GET"].has_default)
+        self.assertFalse(refs["REQ_SUBSCRIPT"].has_default)
+
+    def test_dockerfile_static_env_suppressed_from_drf001_and_uv_builtins(self) -> None:
+        """ENV-066 & ENV-078: Static Dockerfile ENV literals skip DRF001 and uv built-ins are ignored."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env.example").write_text("APP_PORT=8000\n", encoding="utf-8")
+            (root / "Dockerfile").write_text(
+                "FROM python:3.12-slim\n"
+                "ENV UV_PROJECT_ENVIRONMENT=/app/.venv\n"
+                "ENV UV_NO_MANAGED_PYTHON=1\n"
+                "ENV UV_NO_CACHE=1\n"
+                'ENV MIX_ENV="prod"\n'
+                "ENV PGDATA=/data/pg\n"
+                "ENV RUNTIME_EMPTY=\n",
+                encoding="utf-8",
+            )
+            (root / "app.py").write_text('import os\nos.environ["APP_PORT"]\n', encoding="utf-8")
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertNotIn("UV_PROJECT_ENVIRONMENT", names)
+            self.assertNotIn("UV_NO_MANAGED_PYTHON", names)
+            self.assertNotIn("UV_NO_CACHE", names)
+            self.assertIn("MIX_ENV", names)
+            self.assertIn("PGDATA", names)
+            result = run_audit(root)
+            drf001_vars = {f.variable for f in result.findings if f.rule_id == "DRF001"}
+            self.assertNotIn("MIX_ENV", drf001_vars)
+            self.assertNotIn("PGDATA", drf001_vars)
+            self.assertIn("RUNTIME_EMPTY", drf001_vars)
+
+    def test_gha_comments_render_yaml_and_env_schema_autodiscovery(self) -> None:
+        """ENV-076, ENV-077 & ENV-079: GHA comment skip, render.yaml envVars, and .env.schema discovery."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\njobs:\n  test:\n    env:\n"
+                "      # RAILS_MASTER_KEY: ${{ secrets.RAILS_MASTER_KEY }}\n"
+                "      ACTIVE_CI_TOKEN: ${{ secrets.ACTIVE_CI_TOKEN }}\n",
+                encoding="utf-8",
+            )
+            (root / "render.yaml").write_text(
+                "services:\n"
+                "  - type: web\n"
+                "    name: app\n"
+                "    envVars:\n"
+                "      - key: DEMO_MODE\n"
+                "        value: true\n"
+                "      - key: SECRET_KEY_BASE\n"
+                "        generateValue: true\n"
+                "      - key: EXTERNAL_API_KEY\n"
+                "        sync: false\n",
+                encoding="utf-8",
+            )
+            (root / ".env.schema").write_text(
+                "ACTIVE_CI_TOKEN=placeholder\n"
+                "DEMO_MODE=true\n"
+                "SECRET_KEY_BASE=placeholder\n"
+                "EXTERNAL_API_KEY=placeholder\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertNotIn("RAILS_MASTER_KEY", by_name)
+            self.assertIn("ACTIVE_CI_TOKEN", by_name)
+            self.assertTrue(by_name["DEMO_MODE"].has_default)
+            self.assertTrue(by_name["SECRET_KEY_BASE"].has_default)
+            self.assertFalse(by_name["EXTERNAL_API_KEY"].has_default)
+            result = run_audit(root)
+            self.assertEqual(result.error_count, 0)
+            self.assertEqual(len(result.declared_entries), 4)
+
+    def test_go_empty_fallback_table_loop_local_var_and_envconfig(self) -> None:
+        """ENV-034, ENV-080 & ENV-084: Go fallback, local vars, struct slice tables, and envconfig."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "types.go").write_text(
+                "package cfg\n"
+                "type AppConfig struct {\n"
+                '    Port int `default:"8080"`\n'
+                '    ApiBaseUrl string `split_words:"true" required:"true"`\n'
+                '    CustomKey string `envconfig:"OVERRIDE_KEY" default:"x"`\n'
+                '    IgnoredField string `ignored:"true"`\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "main.go").write_text(
+                'package cfg\nimport ("os"; "github.com/kelseyhightower/envconfig")\n'
+                "func load() {\n"
+                '    port := os.Getenv("FALLBACK_PORT")\n'
+                '    if port == "" { port = "8080" }\n'
+                '    req := os.Getenv("REQUIRED_GO_KEY")\n'
+                '    protoVar := "OTEL_EXPORTER_OTLP_PROTOCOL"\n'
+                "    _ = os.Getenv(protoVar)\n"
+                "    intVars := []struct{ name string; dst *int }{\n"
+                '        {"LOG_RETENTION_DAYS", nil},\n'
+                '        {"AUDIT_RETENTION_DAYS", nil},\n'
+                "    }\n"
+                "    for _, v := range intVars { _ = os.Getenv(v.name) }\n"
+                "    var c AppConfig\n"
+                '    _ = envconfig.Process("MYAPP", &c)\n'
+                "    _ = req\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertTrue(by_name["FALLBACK_PORT"].has_default)
+            self.assertFalse(by_name["REQUIRED_GO_KEY"].has_default)
+            self.assertIn("OTEL_EXPORTER_OTLP_PROTOCOL", by_name)
+            self.assertIn("LOG_RETENTION_DAYS", by_name)
+            self.assertIn("AUDIT_RETENTION_DAYS", by_name)
+            self.assertIn("MYAPP_PORT", by_name)
+            self.assertTrue(by_name["MYAPP_PORT"].has_default)
+            self.assertIn("MYAPP_API_BASE_URL", by_name)
+            self.assertFalse(by_name["MYAPP_API_BASE_URL"].has_default)
+            self.assertIn("MYAPP_OVERRIDE_KEY", by_name)
+            self.assertNotIn("MYAPP_IGNOREDFIELD", by_name)
+
+    def test_sec001_rfc2606_example_domain_placeholder_allowed(self) -> None:
+        """ENV-081: RFC 2606 example domain URLs in templates are treated as placeholders."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env.example").write_text(
+                "#DATABASE_URL=postgres://ragmux:ragmux@db.example.com:5432/ragmux?sslmode=require\n"
+                "REAL_DB_URL=postgres://produser:S3cr3tP4ss!@prod-db.internal:5432/app\n",
+                encoding="utf-8",
+            )
+            (root / "app.py").write_text(
+                'import os\nos.getenv("DATABASE_URL")\nos.environ["REAL_DB_URL"]\n',
+                encoding="utf-8",
+            )
+            result = run_audit(root)
+            sec001_vars = {f.variable for f in result.findings if f.rule_id == "SEC001"}
+            self.assertNotIn("DATABASE_URL", sec001_vars)
+            self.assertIn("REAL_DB_URL", sec001_vars)
+
+    def test_elixir_env_map_helpers_and_extensionless_posix_shell(self) -> None:
+        """ENV-082 & ENV-083: Elixir env map helper/Map.get and extensionless #!/bin/sh scripts."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib").mkdir()
+            (root / "lib" / "watchdog.ex").write_text(
+                "defmodule Watchdog do\n"
+                "  def settings(env \\\\ System.get_env()) do\n"
+                '    interval = number(env, "PURPLEFLOW_WATCHDOG_INTERVAL", 5)\n'
+                '    timeout = Map.get(env, "PURPLEFLOW_WATCHDOG_TIMEOUT", "10")\n'
+                '    token = Map.fetch!(env, "PURPLEFLOW_WATCHDOG_TOKEN")\n'
+                "    {interval, timeout, token}\n"
+                "  end\n"
+                "end\n",
+                encoding="utf-8",
+            )
+            (root / "rel" / "bin").mkdir(parents=True)
+            (root / "rel" / "bin" / "server").write_text(
+                "#!/bin/sh\n"
+                'export HEART_COMMAND="${HEART_COMMAND:-/app/bin/server start}"\n'
+                'exec /app/bin/server "${PURPLEFLOW_HEART}"\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertTrue(by_name["PURPLEFLOW_WATCHDOG_INTERVAL"].has_default)
+            self.assertTrue(by_name["PURPLEFLOW_WATCHDOG_TIMEOUT"].has_default)
+            self.assertFalse(by_name["PURPLEFLOW_WATCHDOG_TOKEN"].has_default)
+            self.assertTrue(by_name["HEART_COMMAND"].has_default)
+            self.assertFalse(by_name["PURPLEFLOW_HEART"].has_default)
+
+    def test_kotlin_spring_config_properties_multi_dollar_value_and_tmpl_js(self) -> None:
+        """ENV-085 & ENV-086: Kotlin @ConfigurationProperties, @Value($$"${...}"), commented TF .env, and *.tmpl.js."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AppProperties.kt").write_text(
+                '@ConfigurationProperties(prefix = "app")\n'
+                "class AppProperties {\n"
+                '    var apiBaseUrl: String = "http://localhost"\n'
+                "    var tours: Tours = Tours()\n"
+                "    class Tours {\n"
+                "        lateinit var authToken: String\n"
+                "    }\n"
+                "}\n"
+                "class TourService(\n"
+                '    @Value($$"${app.mail.smtp-host:localhost}") val host: String,\n'
+                '    @Value($$"${app.mail.api-key}") val apiKey: String\n'
+                ")\n",
+                encoding="utf-8",
+            )
+            (root / "window-env.tmpl.js").write_text(
+                'window.__env = { version: "${APP_VERSION}", token: "${MAPBOX_ACCESS_TOKEN}" };\n',
+                encoding="utf-8",
+            )
+            (root / ".env.example").write_text(
+                "#APPCTL_DB_PASSWORD=${db_password}\n"
+                "APP_VERSION=1.0.0\n"
+                "MAPBOX_ACCESS_TOKEN=placeholder\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("APP_API_BASE_URL", by_name)
+            self.assertTrue(by_name["APP_API_BASE_URL"].has_default)
+            self.assertIn("APP_TOURS_AUTH_TOKEN", by_name)
+            self.assertFalse(by_name["APP_TOURS_AUTH_TOKEN"].has_default)
+            self.assertIn("APP_MAIL_SMTP_HOST", by_name)
+            self.assertTrue(by_name["APP_MAIL_SMTP_HOST"].has_default)
+            self.assertIn("APP_MAIL_API_KEY", by_name)
+            self.assertFalse(by_name["APP_MAIL_API_KEY"].has_default)
+            self.assertIn("APP_VERSION", by_name)
+            self.assertIn("MAPBOX_ACCESS_TOKEN", by_name)
+
+            from envscope.dotenv_parser import parse_dotenv_file
+            entries, findings = parse_dotenv_file(root / ".env.example", include_commented_templates=True)
+            entry_names = [e.name for e in entries]
+            self.assertNotIn("APPCTL_DB_PASSWORD", entry_names)
+            self.assertEqual(len(findings), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,6 +61,11 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "PYTHONUTF8",
     "UV_COMPILE_BYTECODE",
     "UV_LINK_MODE",
+    # uv build & package manager built-ins (ENV-078)
+    "UV_PROJECT_ENVIRONMENT", "UV_NO_MANAGED_PYTHON", "UV_NO_CACHE",
+    "UV_CACHE_DIR", "UV_PYTHON", "UV_SYSTEM_PYTHON", "UV_FROZEN",
+    "UV_LOCKED", "UV_OFFLINE", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL",
+    "UV_PYTHON_DOWNLOADS", "UV_PYTHON_PREFERENCE",
     "PIP_NO_CACHE_DIR",
     "PIP_DISABLE_PIP_VERSION_CHECK",
     "DEBIAN_FRONTEND",
@@ -547,11 +552,12 @@ def scan_python_source(
                     has_default = len(node.args) >= 2 or any(
                         kw.arg == "default" for kw in node.keywords
                     )
+                    # 1-arg os.getenv("KEY") and os.environ.get("KEY") return None without raising (ENV-057)
                     if not has_default and (
                         is_getenv
                         or (is_environ_method and isinstance(func, ast.Attribute) and func.attr == "get")
                     ):
-                        has_default = _is_optional_python_context(node, parent_map)
+                        has_default = True
                     default_val = None
                     if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
                         default_val = (
@@ -758,6 +764,18 @@ _GO_CONST_SINGLE_RE = re.compile(r'^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:str
 _GO_CONST_BLOCK_RE = re.compile(r"^\s*const\s*\(([^)]*)\)", re.M | re.S)
 _GO_CONST_LINE_RE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:string\s*)?=\s*"([A-Z][A-Z0-9_]{1,})"', re.M)
 _GO_CONST_REF_RE = re.compile(r"\bos\.(?:Getenv|LookupEnv)\(\s*(?:([A-Za-z_][A-Za-z0-9_]*)\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\)")
+_GO_LOCAL_STR_VAR_RE = re.compile(r'\b(?:var\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:string\s*)?:?=\s*"([A-Z][A-Z0-9_]{1,})"')
+_GO_ASSIGN_GETENV_RE = re.compile(r'\b([a-zA-Z_][a-zA-Z0-9_]*)(?:\s*,\s*([a-zA-Z_][a-zA-Z0-9_]*))?\s*:?=\s*os\.(?:Getenv|LookupEnv)\(')
+_GO_STRUCT_START_RE = re.compile(r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\s*\{", re.M)
+_GO_ENVCONFIG_PROC_RE = re.compile(
+    r'\benvconfig\.(?:Must)?Process\(\s*("(?:[^"]*)"|[A-Za-z_][A-Za-z0-9_.]*)\s*,\s*&?([A-Za-z_][A-Za-z0-9_]*)\s*\)'
+)
+
+
+def _camel_to_upper_snake(name: str) -> str:
+    s1 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    s2 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s1)
+    return s2.upper()
 
 
 def _extract_go_file_constants(text: str) -> Tuple[str, Dict[str, str]]:
@@ -772,15 +790,118 @@ def _extract_go_file_constants(text: str) -> Tuple[str, Dict[str, str]]:
     return pkg, consts
 
 
+def _extract_go_structs(text: str) -> Tuple[str, Dict[str, List[Tuple[str, bool, int]]]]:
+    """Extract Go struct fields with envconfig naming/default metadata (ENV-084).
+
+    Returns (package_name, {StructName: [(derived_key_without_prefix, has_default, line_no), ...]}).
+    """
+    pkg_m = _GO_PKG_RE.search(text)
+    pkg = pkg_m.group(1) if pkg_m else ""
+    structs: Dict[str, List[Tuple[str, bool, int]]] = {}
+    lines = text.splitlines()
+    for m in _GO_STRUCT_START_RE.finditer(text):
+        struct_name = m.group(1)
+        start_line_idx = text.count("\n", 0, m.start())
+        fields: List[Tuple[str, bool, int]] = []
+        depth = 0
+        for idx in range(start_line_idx, len(lines)):
+            raw_line = lines[idx]
+            stripped = raw_line.strip()
+            if idx == start_line_idx:
+                depth += raw_line.count("{") - raw_line.count("}")
+                if depth <= 0:
+                    break
+                continue
+            if stripped.startswith("//") or stripped.startswith("/*"):
+                continue
+            depth += raw_line.count("{") - raw_line.count("}")
+            if depth <= 0:
+                break
+            if depth != 1 or not stripped:
+                continue
+            fm = re.match(r"^([A-Z][A-Za-z0-9_]*)\s+[^`]+(?:`([^`]*)`)?", stripped)
+            if not fm:
+                continue
+            fname, tag_str = fm.group(1), fm.group(2) or ""
+            if 'ignored:"true"' in tag_str or 'envconfig:"-"' in tag_str:
+                continue
+            ec_m = re.search(r'envconfig:"([^"]+)"', tag_str)
+            split_words = 'split_words:"true"' in tag_str
+            required_tag = 'required:"true"' in tag_str
+            has_default_tag = bool(re.search(r'default:"[^"]*"', tag_str))
+            if ec_m and ec_m.group(1):
+                key = ec_m.group(1).upper()
+            elif split_words:
+                key = _camel_to_upper_snake(fname)
+            else:
+                key = fname.upper()
+            has_default = has_default_tag and not required_tag
+            fields.append((key, has_default, idx + 1))
+        if fields:
+            structs[struct_name] = fields
+    return pkg, structs
+
+
+def _go_has_empty_fallback(lines: List[str], idx: int) -> bool:
+    """Detect `if v == ""`, `if len(v) == 0`, `if !ok`, or inline empty checks after os.Getenv (ENV-034)."""
+    line = lines[idx]
+    if re.search(r'os\.Getenv\([^)]+\)\s*(?:==|!=)\s*""', line):
+        return True
+    am = _GO_ASSIGN_GETENV_RE.search(line)
+    if not am:
+        return False
+    var_name = am.group(1)
+    ok_name = am.group(2)
+    lookahead = 0
+    for nxt in lines[idx + 1:]:
+        ns = nxt.strip()
+        if not ns or ns.startswith("//"):
+            continue
+        lookahead += 1
+        if lookahead > 4:
+            break
+        if re.search(rf'\bif\s+(?:{re.escape(var_name)}\s*(?:==|!=)\s*""|len\(\s*{re.escape(var_name)}\s*\)\s*(?:==|>)\s*0)', ns):
+            return True
+        if ok_name and re.search(rf'\bif\s+!?{re.escape(ok_name)}\b', ns):
+            return True
+    return False
+
+
 def _scan_go(
     text: str,
     file_path: str,
     repo_go_consts: Dict[Tuple[str, str], str] | None = None,
+    repo_go_structs: Dict[Tuple[str, str], List[Tuple[str, bool, int]]] | None = None,
 ) -> List[EnvReference]:
-    refs = _scan_regex_lines(text, file_path, GO_PATTERNS, "go")
+    lines = text.splitlines()
+    refs: List[EnvReference] = []
+    seen: Set[Tuple[str, int]] = set()
+
+    # 1. Direct os.Getenv / os.LookupEnv / viper.* literals + ENV-034 fallback check
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
+        stripped = line.lstrip()
+        if stripped.startswith("//") or stripped.startswith("/*"):
+            continue
+        for pat in GO_PATTERNS:
+            for m in pat.finditer(line):
+                name = m.group(1)
+                has_def = _go_has_empty_fallback(lines, idx)
+                seen.add((name, line_no))
+                refs.append(EnvReference(name=name, file_path=file_path, line=line_no, source_kind="go", has_default=has_def))
+
+    # 2. Constants and local string variable indirection (ENV-080)
     pkg, local_consts = _extract_go_file_constants(text)
-    seen = {(r.name, r.line) for r in refs}
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    local_vars: Dict[str, str] = {}
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith("//") or stripped.startswith("/*"):
+            continue
+        for lm in _GO_LOCAL_STR_VAR_RE.finditer(line):
+            local_vars[lm.group(1)] = lm.group(2)
+
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
         stripped = line.lstrip()
         if stripped.startswith("//") or stripped.startswith("/*"):
             continue
@@ -788,14 +909,95 @@ def _scan_go(
             qual_pkg, ident = m.group(1), m.group(2)
             resolved: str | None = None
             if qual_pkg is None:
-                resolved = local_consts.get(ident)
+                resolved = local_consts.get(ident) or local_vars.get(ident)
                 if resolved is None and repo_go_consts and pkg:
                     resolved = repo_go_consts.get((pkg, ident))
             elif repo_go_consts:
                 resolved = repo_go_consts.get((qual_pkg, ident))
             if resolved and (resolved, line_no) not in seen:
                 seen.add((resolved, line_no))
-                refs.append(EnvReference(name=resolved, file_path=file_path, line=line_no, source_kind="go"))
+                has_def = _go_has_empty_fallback(lines, idx)
+                refs.append(EnvReference(name=resolved, file_path=file_path, line=line_no, source_kind="go", has_default=has_def))
+
+    # 3. Anonymous struct slice tables iterated with os.Getenv(item.field) (ENV-080)
+    field_accesses = set(re.findall(r"\bos\.(?:Getenv|LookupEnv)\(\s*[a-zA-Z_][a-zA-Z0-9_]*\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\)", text))
+    if field_accesses:
+        for tm in re.finditer(r"\[\]struct\s*\{([^}]+)\}\s*\{", text):
+            struct_def = tm.group(1)
+            # Determine string field names & positions in the anonymous struct
+            field_names: List[str] = []
+            for fseg in re.split(r"[\n;]", struct_def):
+                fseg = fseg.strip()
+                if not fseg:
+                    continue
+                fm = re.match(r"([a-zA-Z_][a-zA-Z0-9_]*)\s+([a-zA-Z0-9_*\[\]]+)", fseg)
+                if fm:
+                    field_names.append(fm.group(1))
+            matching_fields = [f for f in field_names if f in field_accesses]
+            if not matching_fields:
+                continue
+            # Scan balanced braces of the slice literal
+            body_start = tm.end()
+            depth = 1
+            pos = body_start
+            while pos < len(text) and depth > 0:
+                if text[pos] == "{":
+                    depth += 1
+                elif text[pos] == "}":
+                    depth -= 1
+                pos += 1
+            slice_body = text[body_start:pos - 1]
+            base_line = text.count("\n", 0, body_start) + 1
+            for lm in re.finditer(r'"([A-Z][A-Z0-9_]{2,})"', slice_body):
+                key = lm.group(1)
+                lno = base_line + slice_body.count("\n", 0, lm.start())
+                if (key, lno) not in seen:
+                    seen.add((key, lno))
+                    refs.append(EnvReference(name=key, file_path=file_path, line=lno, source_kind="go", has_default=True))
+
+    # 4. github.com/kelseyhightower/envconfig Process/MustProcess (ENV-084)
+    if "envconfig" in text:
+        _, local_structs = _extract_go_structs(text)
+        # Map local variable names to their (pkg_qualifier, StructTypeName)
+        var_types: Dict[str, Tuple[str | None, str]] = {}
+        for vm in re.finditer(r"\bvar\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?([A-Z][A-Za-z0-9_]*)\b", text):
+            var_types[vm.group(1)] = (vm.group(2), vm.group(3))
+        for vm in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:=\s*&?(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?([A-Z][A-Za-z0-9_]*)\s*\{", text):
+            var_types[vm.group(1)] = (vm.group(2), vm.group(3))
+        for vm in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+\*?(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?([A-Z][A-Za-z0-9_]*)\b", text):
+            var_types.setdefault(vm.group(1), (vm.group(2), vm.group(3)))
+
+        for pm in _GO_ENVCONFIG_PROC_RE.finditer(text):
+            raw_prefix, cfg_var = pm.group(1), pm.group(2)
+            proc_line = text.count("\n", 0, pm.start()) + 1
+            prefix = ""
+            if raw_prefix.startswith('"') and raw_prefix.endswith('"'):
+                prefix = raw_prefix[1:-1]
+            else:
+                if "." in raw_prefix:
+                    qp, qi = raw_prefix.split(".", 1)
+                    prefix = (repo_go_consts or {}).get((qp, qi), "")
+                else:
+                    prefix = local_consts.get(raw_prefix) or local_vars.get(raw_prefix) or (repo_go_consts or {}).get((pkg, raw_prefix), "")
+            if cfg_var not in var_types:
+                continue
+            qpkg, stype = var_types[cfg_var]
+            fields: List[Tuple[str, bool, int]] | None = None
+            if qpkg is None:
+                fields = local_structs.get(stype)
+                if fields is None and repo_go_structs and pkg:
+                    fields = repo_go_structs.get((pkg, stype))
+            elif repo_go_structs:
+                fields = repo_go_structs.get((qpkg, stype))
+            if not fields:
+                continue
+            norm_prefix = f"{prefix.upper()}_" if prefix else ""
+            for fkey, fdef, _ in fields:
+                full_key = f"{norm_prefix}{fkey}" if norm_prefix and not fkey.startswith(norm_prefix) else fkey
+                if (full_key, proc_line) not in seen:
+                    seen.add((full_key, proc_line))
+                    refs.append(EnvReference(name=full_key, file_path=file_path, line=proc_line, source_kind="go", has_default=fdef))
+
     return refs
 
 
@@ -1055,11 +1257,12 @@ def _scan_docker(text: str, file_path: str) -> List[EnvReference]:
             continue
         if parts and "=" not in parts[0]:
             # Legacy ENV key value form.
-            parts = [parts[0] + "="] if len(parts) > 1 else []
+            parts = [f"{parts[0]}={' '.join(parts[1:])}"] if len(parts) > 1 else []
         for part in parts:
-            key, sep, _ = part.partition("=")
+            key, sep, val = part.partition("=")
             if sep and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-                refs.append(EnvReference(key, file_path, start, "docker", has_default=True))
+                is_static = bool(val) and "$" not in val
+                refs.append(EnvReference(key, file_path, start, "docker", has_default=True, is_static_declaration=is_static))
     return refs
 
 
@@ -1108,12 +1311,87 @@ def _scan_logback_xml(text: str, rel_path: str) -> List[EnvReference]:
     return refs
 
 
+def _scan_gha_yaml(text: str, rel_path: str) -> List[EnvReference]:
+    """Scan GitHub Actions workflow YAML while ignoring commented lines (ENV-076)."""
+    refs: List[EnvReference] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        for match in GHA_ENV_PATTERN.finditer(line):
+            refs.append(EnvReference(name=match.group(1), file_path=rel_path, line=line_no, source_kind="github_actions"))
+    return refs
+
+
+_RENDER_ENV_KEY_RE = re.compile(r"^\s*-\s*key:\s*['\"]?([A-Z][A-Z0-9_]{1,})['\"]?\s*$")
+
+
+def _scan_render_yaml(text: str, rel_path: str) -> List[EnvReference]:
+    """Scan Render Blueprint (render.yaml) services[].envVars[].key declarations (ENV-077)."""
+    refs: List[EnvReference] = []
+    lines = text.splitlines()
+    in_env_vars = False
+    env_indent = -1
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if stripped == "envVars:":
+            in_env_vars = True
+            env_indent = indent
+            continue
+        if in_env_vars:
+            if indent <= env_indent and not stripped.startswith("-"):
+                in_env_vars = False
+                continue
+            m = _RENDER_ENV_KEY_RE.match(line)
+            if m:
+                has_bound_value = False
+                for nxt in lines[idx + 1:]:
+                    ns = nxt.strip()
+                    if not ns or ns.startswith("#"):
+                        continue
+                    ni = len(nxt) - len(nxt.lstrip())
+                    if ni <= indent:
+                        break
+                    if ns.startswith(("value:", "generateValue:", "fromDatabase:", "fromService:", "fromGroup:")):
+                        has_bound_value = True
+                        break
+                refs.append(
+                    EnvReference(
+                        name=m.group(1),
+                        file_path=rel_path,
+                        line=idx + 1,
+                        source_kind="render_blueprint",
+                        has_default=has_bound_value,
+                    )
+                )
+    return refs
+
+
+_POSIX_SHEBANG_RE = re.compile(r"^#!\s*/(?:usr/)?bin/(?:env\s+(?:-S\s+)?)?(?:sh|bash|zsh)\b")
+
+
+def _is_extensionless_posix_shell(file_path: Path) -> bool:
+    """Return True if an extensionless file begins with a POSIX shell shebang (ENV-083)."""
+    if file_path.suffix != "" or not file_path.is_file():
+        return False
+    try:
+        with file_path.open("rb") as fh:
+            head = fh.read(128).decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    first_line = head.splitlines()[0] if head else ""
+    return bool(_POSIX_SHEBANG_RE.match(first_line))
+
+
 def scan_file(
     path: Path,
     rel_root: Path,
     include_builtins: bool = False,
     repo_go_consts: Dict[Tuple[str, str], str] | None = None,
     repo_py_env_helpers: Dict[str, Tuple[int, bool]] | None = None,
+    repo_go_structs: Dict[Tuple[str, str], List[Tuple[str, bool, int]]] | None = None,
 ) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
     """Scan a single source or config file and return (references, inline_ignores)."""
     rel_path = str(path.relative_to(rel_root))
@@ -1130,14 +1408,17 @@ def scan_file(
     if suffix == ".py":
         return scan_python_source(text, rel_path, repo_py_env_helpers=repo_py_env_helpers), ignores
     if suffix in (".js", ".jsx", ".mjs", ".cjs"):
-        return _scan_js_ts(text, rel_path, "javascript", include_builtins), ignores
+        js_refs = _scan_js_ts(text, rel_path, "javascript", include_builtins)
+        if name_lower.endswith(".tmpl.js"):
+            js_refs.extend(_scan_template(text, rel_path))
+        return js_refs, ignores
     if suffix in (".ts", ".tsx", ".mts", ".cts"):
         return _scan_js_ts(text, rel_path, "typescript", include_builtins), ignores
     if suffix in (".rb", ".rake", ".php", ".ex", ".exs", ".kt", ".kts", ".java", ".erb", ".properties", ".conf"):
         from envscope.literal_scanner import scan_literal_source
         return scan_literal_source(text, rel_path, suffix), ignores
     if suffix == ".go":
-        return _scan_go(text, rel_path, repo_go_consts=repo_go_consts), ignores
+        return _scan_go(text, rel_path, repo_go_consts=repo_go_consts, repo_go_structs=repo_go_structs), ignores
     if suffix == ".rs":
         from envscope.literal_scanner import scan_clap_attributes
         return _scan_rust(text, rel_path) + scan_clap_attributes(text, rel_path), ignores
@@ -1154,11 +1435,16 @@ def scan_file(
     if suffix in (".yml", ".yaml"):
         norm = rel_path.replace("\\", "/")
         if norm.startswith(".github/workflows/"):
-            return _scan_regex_lines(text, rel_path, [GHA_ENV_PATTERN], "github_actions"), ignores
+            return _scan_gha_yaml(text, rel_path), ignores
+        if name_lower in ("render.yaml", "render.yml"):
+            return _scan_render_yaml(text, rel_path), ignores
         k8s_refs = _scan_k8s_yaml(text, rel_path)
         spring_refs = _scan_spring_yaml(text, rel_path) if name_lower.startswith(("application", "bootstrap")) else []
         from envscope.literal_scanner import scan_literal_source
         return k8s_refs + spring_refs + scan_literal_source(text, rel_path, ".yaml_erb"), ignores
+
+    if suffix == "" and _POSIX_SHEBANG_RE.match(text.splitlines()[0] if text else ""):
+        return _scan_shell(text, rel_path), ignores
 
     return [], ignores
 
@@ -1180,6 +1466,7 @@ def scan_repository(
     ignores_by_file: Dict[str, Dict[int, Set[str]]] = {}
     scanned_count = 0
     repo_go_consts: Dict[Tuple[str, str], str] = {}
+    repo_go_structs: Dict[Tuple[str, str], List[Tuple[str, bool, int]]] = {}
     repo_py_env_helpers: Dict[str, Tuple[int, bool]] = {}
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -1200,6 +1487,10 @@ def scan_repository(
                 if pkg_name:
                     for cname, cval in file_consts.items():
                         repo_go_consts.setdefault((pkg_name, cname), cval)
+                spkg, file_structs = _extract_go_structs(src_text)
+                if spkg:
+                    for sname, sfields in file_structs.items():
+                        repo_go_structs.setdefault((spkg, sname), sfields)
             elif fl.endswith(".py"):
                 for hname, hspec in _extract_python_env_helpers(src_text).items():
                     if "env" in hname.lower() and hname.lower() not in _PY_GENERIC_HELPER_NAMES:
@@ -1243,6 +1534,7 @@ def scan_repository(
                 or _is_compose_filename(name_lower)
                 or name_lower.endswith(".sh.eex")
                 or (name_lower.startswith("logback") and suffix == ".xml")
+                or _is_extensionless_posix_shell(file_path)
             )
             if not is_supported:
                 continue
@@ -1254,6 +1546,7 @@ def scan_repository(
                 include_builtins=include_builtins,
                 repo_go_consts=repo_go_consts,
                 repo_py_env_helpers=repo_py_env_helpers,
+                repo_go_structs=repo_go_structs,
             )
             scanned_count += 1
             if file_ignores:

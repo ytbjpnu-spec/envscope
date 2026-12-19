@@ -17,7 +17,7 @@
 
 ## Phase 3: Real-World Hardening & Distribution (v0.3.0) — IN PROGRESS
 - [ ] Run `envscope` on real popular OSS repos to audit and fix edge cases (multiline `.env`, Helm `values.yaml`, monorepo nested `.env.example`)
-- [x] Expand test suite to 30+ unit & integration tests (62 local tests)
+- [x] Expand test suite to 30+ unit & integration tests (69 local tests)
 - [x] Publish `envscope-cli` to PyPI via Trusted Publishing (OIDC) and create GitHub Release `v0.2.0` with wheel/sdist
 - [ ] Publish GitHub Action to GitHub Marketplace
 - [ ] Prepare genuine upstream OSS contribution PR candidates for maintainer review
@@ -35,3 +35,4 @@
 - [x] Add Rust optional env & Cargo filters, Ruby write/guard/const handling, YAML commented ERB skip, PHP `getenv()` optionality, Elixir Dotenvy `env!/2,3`, Go `const` indirection & runtime/test filters, Nginx `*.template`, Spring `@Value`, and `*.env.example` auto-discovery.
 - [x] Add Python custom env wrapper AST tracking, Java/Kotlin constant & extension indirection, Rust EnvFilter & closure/helper indirection, Spring YAML, Compose variant overlays, Logback XML, Elixir `*.sh.eex`, and `SEC002` `*_PATH` hygiene.
 - [ ] Extend semantic extraction for Zod/NestJS, Go envconfig/Viper, advanced shell flows and scoped monorepo/Helm contracts.
+- [x] Add Go fallback/table-loop/local-var/`envconfig` derivation, Python 1-arg `os.getenv`/`os.environ.get` optionality, Dockerfile static literal `ENV` `DRF001` suppression, `uv` built-ins, GHA comment skip, `render.yaml`, `.env.schema`, RFC 2606 `SEC001` placeholders, Elixir `env` map lookups, extensionless POSIX shell scripts, Kotlin/Spring `@ConfigurationProperties` & multi-dollar `@Value`, and `*.tmpl.js` + commented template interpolation handling.

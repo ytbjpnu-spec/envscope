@@ -11,7 +11,7 @@ from envscope.dotenv_parser import parse_dotenv_file
 from envscope.models import AuditReport, ContractRule, EnvEntry, Finding
 from envscope.security import audit_template_secrets
 
-DEFAULT_TEMPLATE_CANDIDATES = (".env.example", ".env.template", ".env.sample", ".sample.env", ".example.env", ".template.env", ".envrc.example")
+DEFAULT_TEMPLATE_CANDIDATES = (".env.example", ".env.template", ".env.sample", ".sample.env", ".example.env", ".template.env", ".envrc.example", ".env.schema")
 DEFAULT_CONTRACT_NAME = "envscope.toml"
 
 
@@ -133,6 +133,8 @@ def run_audit(
     if effective_template or rules:
         for var_name, refs in sorted(code_var_map.items()):
             if var_name not in declared_names:
+                if all(r.is_static_declaration for r in refs):
+                    continue
                 first_ref = refs[0]
                 all_have_defaults = all(r.has_default for r in refs)
                 severity = "warning" if all_have_defaults else "error"

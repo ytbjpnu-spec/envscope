@@ -20,7 +20,10 @@ SECRET_VALUE_PATTERNS: List[tuple[str, re.Pattern[str]]] = [
 ]
 
 # URLs with embedded credentials, e.g. postgres://user:pass@host/db or redis://:pass@host
-URL_CREDENTIAL_PATTERN = re.compile(r"[a-z][a-z0-9+.-]*://([^:/@\s]*):([^@\s]+)@")
+URL_CREDENTIAL_PATTERN = re.compile(r"[a-z][a-z0-9+.-]*://([^:/@\s]*):([^@\s]+)@([^:/?\s#]+)?")
+
+RFC2606_SAFE_HOSTS = ("example.com", "example.org", "example.net", "localhost", "127.0.0.1")
+RFC2606_SAFE_TLDS = (".example.com", ".example.org", ".example.net", ".example", ".test", ".invalid", ".localhost")
 
 SENSITIVE_NAME_TOKENS = (
     "SECRET",
@@ -83,14 +86,26 @@ def _looks_like_placeholder(value: str) -> bool:
     return any(marker in low for marker in SAFE_PLACEHOLDER_MARKERS)
 
 
+def _is_rfc2606_safe_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    if not h:
+        return False
+    return h in RFC2606_SAFE_HOSTS or h.endswith(RFC2606_SAFE_TLDS)
+
+
 def has_embedded_url_secret(value: str, *, allow_placeholders: bool = False) -> bool:
     """Return True if value contains URL-embedded credentials (e.g., scheme://user:pass@host)."""
     for match in URL_CREDENTIAL_PATTERN.finditer(value):
         password = match.group(2).strip()
+        host = (match.group(3) or "").strip()
         if not password:
             continue
         if allow_placeholders:
-            if _looks_like_placeholder(password) or password.lower() in SAFE_URL_PASSWORDS:
+            if (
+                _looks_like_placeholder(password)
+                or password.lower() in SAFE_URL_PASSWORDS
+                or _is_rfc2606_safe_host(host)
+            ):
                 continue
         return True
     return False

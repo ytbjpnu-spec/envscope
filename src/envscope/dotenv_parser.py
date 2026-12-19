@@ -41,6 +41,7 @@ def parse_dotenv_text(
     entries: List[EnvEntry] = []
     findings: List[Finding] = []
     seen_keys: dict[str, int] = {}
+    seen_commented_keys: set[str] = set()
 
     lines = text.splitlines()
     idx = 0
@@ -73,7 +74,8 @@ def parse_dotenv_text(
                             c_val = _strip_inline_comment(c_raw)
                     else:
                         c_val = _strip_inline_comment(c_raw)
-                    if c_key not in seen_keys:
+                    if c_key not in seen_keys and c_key not in seen_commented_keys and not re.search(r"\$\{[^}]+\}", c_val):
+                        seen_commented_keys.add(c_key)
                         entries.append(
                             EnvEntry(
                                 name=c_key,
@@ -153,6 +155,8 @@ def parse_dotenv_text(
             )
         else:
             seen_keys[key] = line_no
+            if key in seen_commented_keys:
+                entries = [e for e in entries if not (e.is_commented and e.name == key)]
 
         val_work = val_raw.lstrip()
         is_quoted = False

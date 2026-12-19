@@ -16,6 +16,7 @@ class EnvReference:
     source_kind: str  # python, javascript, typescript, go, rust, shell, docker, github_actions
     has_default: bool = False
     default_value: Optional[str] = None
+    is_static_declaration: bool = False
 
 
 @dataclass(frozen=True)

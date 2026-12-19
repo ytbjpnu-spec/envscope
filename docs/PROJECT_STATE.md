@@ -1,6 +1,6 @@
 # PROJECT_STATE.md
 
-- **Last Updated**: 2026-12-19
+- **Last Updated**: 2026-12-20
 - **Project Name**: `envscope`
 - **Current Version**: `0.2.0`
 - **License**: MIT
@@ -36,3 +36,8 @@
 - Multi-language & template precision (2026-12-18): Rust `option_env!`/`.ok()`/`.unwrap_or*` optionality & Cargo built-ins/test paths, Ruby `ENV[]=` write skip, conditional/comparison guards & constant indirection, YAML `#` comment ERB skip, PHP `getenv()` optionality, Elixir Dotenvy `env!/2,3` & Erlang/C/C++ built-ins, Go same-file/cross-package `const` indirection & runtime built-ins/test helpers, Nginx/envsubst `*.template` & Spring/Kotlin `@Value`, and `*.env.example` template auto-discovery.
 - Multi-language & template precision (2026-12-19): Python same-file & imported custom env wrapper AST tracking, Java `static final String` and Kotlin `const val` + `String.fromEnv()` extension indirection, Rust `EnvFilter::try_from_env`/`from_env`, `std::env::vars()` HashMap/closure/helper indirection, Spring Boot `application*.yml`/`bootstrap*.yml` placeholders, `docker-compose.yml-<variant>` overlays, Logback `logback*.xml` placeholders, Elixir `*.sh.eex` release templates, and `SEC002` `*_PATH` POSIX path exemption.
 - 62 local unit tests; no claim of CI success for these unreleased local commits.
+
+- Go `if v == ""` fallback optionality, local string variable indirection, anonymous struct slice table loops, and `kelseyhightower/envconfig` struct/prefix/`split_words` derivation (`ENV-034`, `ENV-080`, `ENV-084`).
+- Python 1-arg `os.getenv`/`os.environ.get` optionality (`ENV-057`), Dockerfile static literal `ENV` suppression from `DRF001` (`ENV-066`), and `uv` toolchain built-in filtering (`ENV-078`).
+- GitHub Actions workflow comment filtering (`ENV-076`), Render Blueprint `render.yaml` `envVars` scanning (`ENV-077`), Varlock `.env.schema` template auto-discovery (`ENV-079`), and RFC 2606 example domain URL placeholder exemption in `SEC001` (`ENV-081`).
+- Elixir `System.get_env/0` map helper / `Map.get` / `env[...]` lookups (`ENV-082`), extensionless POSIX shell script shebang scanning (`ENV-083`), Kotlin 2.2 multi-dollar `@Value($$"${...}")` & Spring `@ConfigurationProperties` relaxed-binding extraction (`ENV-085`), and `*.tmpl.js` `envsubst` + commented Terraform template interpolation deduplication (`ENV-086`).

@@ -82,8 +82,135 @@ def _extract_interpolations(raw_string: str) -> List[Tuple[int, str]]:
 
 
 def _normalize_microprofile_key(raw: str) -> str:
-    norm = _PROP_NORM.sub("_", raw.strip()).strip("_").upper()
+    # Split camelCase segments before normalizing separators (e.g. apiBaseUrl -> API_BASE_URL)
+    s1 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw.strip())
+    s2 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s1)
+    norm = _PROP_NORM.sub("_", s2).strip("_").upper()
     return norm if norm and _KEY.fullmatch(norm) else ""
+
+
+def _extract_spring_config_properties(
+    tokens: list,
+    values: list[str],
+    line_starts: list[int],
+    start_idx: int,
+    prefix: str,
+    path: str,
+    line_offset: int,
+) -> List[EnvReference]:
+    """Extract relaxed-binding env vars from a Kotlin/Java @ConfigurationProperties class (ENV-085)."""
+    n = len(values)
+    # Advance to the class declaration following the annotation
+    i = start_idx
+    while i < n and values[i] not in ("class", "{"):
+        if values[i] == "fun":
+            return []
+        i += 1
+    if i >= n or values[i] != "class":
+        return []
+
+    def _scan_class_body(class_idx: int, cur_prefix: str) -> Tuple[List[EnvReference], int]:
+        out: List[EnvReference] = []
+        j = class_idx + 2  # skip 'class' and ClassName
+        # Skip optional Kotlin primary constructor (...)
+        if j < n and values[j] == "(":
+            pdepth = 1
+            j += 1
+            while j < n and pdepth > 0:
+                if values[j] == "(":
+                    pdepth += 1
+                elif values[j] == ")":
+                    pdepth -= 1
+                elif pdepth == 1 and values[j] in ("val", "var") and j + 1 < n and tokens[j + 1].lastgroup == "word":
+                    pname = values[j + 1]
+                    # Check if initialized with '=' at pdepth 1 before next ',' or ')'
+                    has_def = False
+                    k = j + 2
+                    inner_d = 0
+                    while k < n:
+                        if values[k] in ("(", "[", "{"):
+                            inner_d += 1
+                        elif values[k] in (")", "]", "}"):
+                            if inner_d == 0:
+                                break
+                            inner_d -= 1
+                        elif inner_d == 0 and values[k] == ",":
+                            break
+                        elif inner_d == 0 and values[k] == "=":
+                            has_def = True
+                        k += 1
+                    norm = _normalize_microprofile_key(f"{cur_prefix}_{pname}" if cur_prefix else pname)
+                    if norm:
+                        out.append(EnvReference(
+                            norm, path,
+                            bisect_right(line_starts, tokens[j + 1].start() - 1) + line_offset,
+                            "jvm", has_default=has_def,
+                        ))
+                j += 1
+        # Advance to class body '{'
+        while j < n and values[j] not in ("{", ";"):
+            j += 1
+        if j >= n or values[j] != "{":
+            return out, j
+        bdepth = 1
+        j += 1
+        # Track nested classes: NestedClassName -> (prop_refs, end_idx)
+        nested_classes: dict[str, List[Tuple[str, bool, int]]] = {}
+        direct_props: List[Tuple[str, str, bool, int]] = []  # (prop_name, type_name, has_def, tok_idx)
+        while j < n and bdepth > 0:
+            v = values[j]
+            if v == "{":
+                bdepth += 1
+            elif v == "}":
+                bdepth -= 1
+                if bdepth == 0:
+                    break
+            elif bdepth == 1:
+                if v == "class" and j + 1 < n and tokens[j + 1].lastgroup == "word":
+                    nested_name = values[j + 1]
+                    nested_refs, end_j = _scan_class_body(j, "")
+                    nested_classes[nested_name] = [(r.name, r.has_default, r.line) for r in nested_refs]
+                    j = end_j + 1
+                    continue
+                if v in ("val", "var") and j + 1 < n and tokens[j + 1].lastgroup == "word":
+                    pname = values[j + 1]
+                    ptype = ""
+                    has_def = False
+                    k = j + 2
+                    if k < n and values[k] == ":" and k + 1 < n:
+                        ptype = values[k + 1]
+                        k += 2
+                    # Scan until newline or '=' on the same line
+                    line_no_p = bisect_right(line_starts, tokens[j + 1].start() - 1)
+                    while k < n and bisect_right(line_starts, tokens[k].start() - 1) == line_no_p:
+                        if values[k] == "=":
+                            has_def = True
+                            if not ptype and k + 1 < n and tokens[k + 1].lastgroup == "word" and values[k + 1][0].isupper():
+                                ptype = values[k + 1]
+                            break
+                        k += 1
+                    direct_props.append((pname, ptype, has_def, j + 1))
+            j += 1
+
+        for pname, ptype, has_def, tok_idx in direct_props:
+            prop_prefix = f"{cur_prefix}_{pname}" if cur_prefix else pname
+            if ptype in nested_classes:
+                for nkey, ndef, nline in nested_classes[ptype]:
+                    norm = _normalize_microprofile_key(f"{prop_prefix}_{nkey}")
+                    if norm:
+                        out.append(EnvReference(norm, path, nline, "jvm", has_default=ndef))
+            else:
+                norm = _normalize_microprofile_key(prop_prefix)
+                if norm:
+                    out.append(EnvReference(
+                        norm, path,
+                        bisect_right(line_starts, tokens[tok_idx].start() - 1) + line_offset,
+                        "jvm", has_default=has_def,
+                    ))
+        return out, j
+
+    refs, _ = _scan_class_body(i, prefix)
+    return refs
 
 
 def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[EnvReference]:
@@ -226,6 +353,25 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                 close_idx = i+3 if at(i+3) == ")" else find_closing_paren(i+1)
                 has_fallback_op = close_idx != -1 and at(close_idx + 1) in ("??", "?:")
                 has_default = token in ("env", "getenv") or has_fallback_op
+        elif lang == "elixir" and token == "Map" and at(i+1) == "." and at(i+2) in ("get", "fetch", "fetch!") and at(i+3) == "(":
+            # Elixir System.get_env/0 map lookup: Map.get(env, "KEY", default) / Map.fetch!(env, "KEY") (ENV-082)
+            if at(i+4) == "env" and at(i+5) == "," and is_literal(i+6) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", values[i+6][1:-1]):
+                k = i+6
+                close_idx = find_closing_paren(i+3)
+                if at(i+2) == "fetch!":
+                    has_default = False
+                elif at(i+7) == ",":
+                    has_default = True
+                else:
+                    has_default = not (close_idx != -1 and at(close_idx + 1) == "||" and at(close_idx + 2) in ("raise", "throw", "exit"))
+        elif lang == "elixir" and token == "env" and at(i+1) == "[" and is_literal(i+2) and at(i+3) == "]" and re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", values[i+2][1:-1]):
+            # Elixir env map bracket lookup: env["KEY"] (ENV-082)
+            k = i+2
+            has_default = at(i+4) == "||" and at(i+5) not in ("raise", "throw", "exit")
+        elif lang == "elixir" and tokens[i].lastgroup == "word" and token not in ("def", "defp", "defmodule", "Map", "Keyword", "System") and at(i+1) == "(" and at(i+2) == "env" and at(i+3) == "," and is_literal(i+4) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", values[i+4][1:-1]):
+            # Elixir env map helper call: number(env, "PURPLEFLOW_WATCHDOG_INTERVAL", 5) (ENV-082)
+            k = i+4
+            has_default = at(i+5) == ","
         elif lang == "elixir" and token == "env!" and (
             i == 0
             or values[i-1] not in (".", "def", "defp")
@@ -320,18 +466,43 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                                 "jvm", has_default=found_default,
                             ))
             elif ann_name == "Value" and at(ann_idx + 1) == "(":
-                # Spring / Kotlin @Value("${KEY}") or @Value("\${KEY:default}") (ENV-051)
+                # Spring / Kotlin @Value("${KEY}"), @Value("\${KEY:default}"), or Kotlin 2.2 @Value($$"${app.prop-name}") (ENV-051, ENV-085)
                 close_idx = find_closing_paren(ann_idx + 1)
                 if close_idx != -1:
                     for j in range(ann_idx + 2, close_idx):
                         if tokens[j].lastgroup == "string" and len(values[j]) >= 2:
                             raw_val = values[j][1:-1]
-                            for m in re.finditer(r"(?:\\)?\$\{([A-Z][A-Z0-9_]*)(:|\})", raw_val):
-                                refs.append(EnvReference(
-                                    m.group(1), path,
-                                    bisect_right(line_starts, tokens[i].start()-1) + line_offset,
-                                    "jvm", has_default=(m.group(2) == ":"),
-                                ))
+                            for m in re.finditer(r"(?:\\)?\$\{([A-Za-z][A-Za-z0-9_.-]*)(:|\})", raw_val):
+                                raw_key = m.group(1)
+                                if re.fullmatch(r"[A-Z][A-Z0-9_]*", raw_key):
+                                    norm_key = raw_key
+                                elif "." in raw_key or "-" in raw_key:
+                                    norm_key = _normalize_microprofile_key(raw_key)
+                                else:
+                                    continue
+                                if norm_key:
+                                    refs.append(EnvReference(
+                                        norm_key, path,
+                                        bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                                        "jvm", has_default=(m.group(2) == ":"),
+                                    ))
+            elif ann_name == "ConfigurationProperties" and at(ann_idx + 1) == "(":
+                # Spring Boot @ConfigurationProperties(prefix = "app") (ENV-085)
+                close_idx = find_closing_paren(ann_idx + 1)
+                if close_idx != -1:
+                    cfg_prefix = ""
+                    j = ann_idx + 2
+                    while j < close_idx:
+                        if values[j] in ("prefix", "value") and at(j + 1) == "=" and j + 2 < close_idx and tokens[j + 2].lastgroup == "string":
+                            cfg_prefix = values[j + 2][1:-1]
+                            break
+                        if j == ann_idx + 2 and tokens[j].lastgroup == "string":
+                            cfg_prefix = values[j][1:-1]
+                            break
+                        j += 1
+                    refs.extend(_extract_spring_config_properties(
+                        tokens, values, line_starts, close_idx + 1, cfg_prefix, path, line_offset
+                    ))
             continue
 
         if k >= 0 and is_literal(k):

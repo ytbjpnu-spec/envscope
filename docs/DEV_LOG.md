@@ -64,3 +64,11 @@
 - Added Spring Boot `application*.yml`/`bootstrap*.yml` placeholder scanning, `docker-compose.yml-<variant>` / `compose.yaml-<variant>` overlay discovery, and Elixir `*.sh.eex` release template scanning.
 - Extended `SEC002` file-path exemption to `*_PATH` POSIX paths alongside `*_FILE`.
 - Expanded local regression suite to 62 passing unit tests.
+
+## 2026-12-20 — Go envconfig/table loops, Kotlin Spring, Elixir map helpers, Render/Varlock & hygiene hardening
+- Resolved 14 real-world backlog items (`ENV-034`, `ENV-057`, `ENV-066`, `ENV-076`–`ENV-086`):
+  - **Go (`code_scanner.py`)**: Treated `if v == ""` / `if len(v) == 0` / `if !ok` fallbacks as `has_default=True` (`ENV-034`); added local string variable indirection and anonymous `[]struct{...}` table loop extraction (`ENV-080`); added `github.com/kelseyhightower/envconfig` `Process`/`MustProcess` struct field + prefix + `split_words:"true"` derivation across same-file and cross-file structs (`ENV-084`).
+  - **Python & Docker (`code_scanner.py`, `models.py`, `analyzer.py`)**: Classified 1-arg `os.getenv("KEY")` and `os.environ.get("KEY")` as `has_default=True` (`ENV-057`); flagged non-empty static literal Dockerfile `ENV KEY=value` as `is_static_declaration=True` to suppress false `DRF001` while keeping `scan` intact (`ENV-066`); added `uv` toolchain built-ins to `IGNORED_BUILTIN_VARS` (`ENV-078`).
+  - **CI, PaaS, Templates & Security (`code_scanner.py`, `analyzer.py`, `dotenv_parser.py`, `security.py`)**: Skipped `#` comments in `.github/workflows/*.yml` (`ENV-076`); added `render.yaml`/`render.yml` `envVars` scanning (`ENV-077`); added `.env.schema` to template auto-discovery (`ENV-079`); exempted RFC 2606 example domains in `SEC001` template URL checks (`ENV-081`); added `*.tmpl.js` `envsubst` scanning and deduplicated/filtered commented `${...}` template lines (`ENV-086`).
+  - **Elixir, Shell & Kotlin/Spring (`literal_scanner.py`, `code_scanner.py`)**: Added Elixir `Map.get`/`Map.fetch!`/`env[...]`/helper `env` map lookups (`ENV-082`); added extensionless POSIX shell script shebang detection (`ENV-083`); added Kotlin 2.2 multi-dollar `@Value($$"${...}")` relaxed-binding and `@ConfigurationProperties(prefix=...)` nested class extraction (`ENV-085`).
+- Added 7 regression test methods in `tests/test_backlog_hardening.py` (69/69 local `unittest` passing).
