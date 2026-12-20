@@ -20,7 +20,7 @@ SECRET_VALUE_PATTERNS: List[tuple[str, re.Pattern[str]]] = [
 ]
 
 # URLs with embedded credentials, e.g. postgres://user:pass@host/db or redis://:pass@host
-URL_CREDENTIAL_PATTERN = re.compile(r"[a-z][a-z0-9+.-]*://([^:/@\s]*):([^@\s]+)@([^:/?\s#]+)?")
+URL_CREDENTIAL_PATTERN = re.compile(r"([a-z][a-z0-9+.-]*)://([^:/@\s]*):([^@\s]+)@([^:/?\s#]+)?")
 
 RFC2606_SAFE_HOSTS = ("example.com", "example.org", "example.net", "localhost", "127.0.0.1")
 RFC2606_SAFE_TLDS = (".example.com", ".example.org", ".example.net", ".example", ".test", ".invalid", ".localhost")
@@ -96,13 +96,17 @@ def _is_rfc2606_safe_host(host: str) -> bool:
 def has_embedded_url_secret(value: str, *, allow_placeholders: bool = False) -> bool:
     """Return True if value contains URL-embedded credentials (e.g., scheme://user:pass@host)."""
     for match in URL_CREDENTIAL_PATTERN.finditer(value):
-        password = match.group(2).strip()
-        host = (match.group(3) or "").strip()
+        scheme = match.group(1).strip().lower()
+        user = match.group(2).strip().lower()
+        password = match.group(3).strip()
+        host = (match.group(4) or "").strip()
         if not password:
             continue
         if allow_placeholders:
+            is_rabbitmq_guest = scheme in ("amqp", "amqps") and user == "guest" and password.lower() == "guest"
             if (
-                _looks_like_placeholder(password)
+                is_rabbitmq_guest
+                or _looks_like_placeholder(password)
                 or password.lower() in SAFE_URL_PASSWORDS
                 or _is_rfc2606_safe_host(host)
             ):

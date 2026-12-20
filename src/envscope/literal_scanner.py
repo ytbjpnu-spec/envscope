@@ -281,6 +281,61 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
             return jvm_consts[values[i]]
         return None
 
+    # Elixir local anonymous wrappers: `required_env = fn key, ... -> System.get_env(key) ... end` (ENV-040)
+    elixir_anon_wrappers: dict[str, tuple[int, bool]] = {}
+    if lang == "elixir":
+        idx = 0
+        while idx < n - 4:
+            if (
+                tokens[idx].lastgroup == "word"
+                and values[idx + 1] == "="
+                and values[idx + 2] == "fn"
+            ):
+                fn_name = values[idx]
+                arrow_idx = -1
+                for j in range(idx + 3, min(n, idx + 40)):
+                    if values[j] == "->":
+                        arrow_idx = j
+                        break
+                    if values[j] in ("end", "do"):
+                        break
+                if arrow_idx != -1:
+                    params: List[str] = []
+                    cur_p = idx + 3
+                    while cur_p < arrow_idx:
+                        if tokens[cur_p].lastgroup == "word" and values[cur_p] != "when":
+                            params.append(values[cur_p])
+                        elif values[cur_p] == "when":
+                            break
+                        cur_p += 1
+                    # Find matching `end` for this `fn`
+                    depth = 1
+                    end_idx = arrow_idx + 1
+                    while end_idx < n and depth > 0:
+                        if values[end_idx] in ("fn", "do"):
+                            depth += 1
+                        elif values[end_idx] == "end":
+                            depth -= 1
+                        end_idx += 1
+                    body_end = end_idx - 1 if depth == 0 else min(n, arrow_idx + 40)
+                    for b_i in range(arrow_idx + 1, body_end - 4):
+                        if (
+                            values[b_i] == "System"
+                            and values[b_i + 1] == "."
+                            and values[b_i + 2] in ("get_env", "fetch_env!")
+                            and values[b_i + 3] == "("
+                            and values[b_i + 4] in params
+                        ):
+                            p_idx = params.index(values[b_i + 4])
+                            body_slice = values[arrow_idx + 1:body_end]
+                            raises_in_body = any(tok in ("raise", "throw", "exit") for tok in body_slice)
+                            is_fetch_bang = values[b_i + 2] == "fetch_env!"
+                            has_get_default = b_i + 5 < body_end and values[b_i + 5] == ","
+                            body_has_def = (not is_fetch_bang) and (not raises_in_body) and (has_get_default or "||" in body_slice)
+                            elixir_anon_wrappers[fn_name] = (p_idx, body_has_def)
+                            break
+            idx += 1
+
     def find_closing_paren(open_idx: int) -> int:
         depth = 0
         for idx in range(open_idx, n):
@@ -314,9 +369,30 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                     or (at(i+4) == "!" and at(i+5) in ("=", "~"))
                     or at(i+4) == "?"
                 )
+                # Postfix conditional guard on same line: `expr(ENV["VAR"]) if ENV["VAR"]` (ENV-100)
+                cur_line_no = bisect_right(line_starts, tokens[i].start()-1)
+                is_postfix_guard = False
+                scan_j = i + 4
+                while scan_j < n and bisect_right(line_starts, tokens[scan_j].start()-1) == cur_line_no:
+                    if values[scan_j] in ("if", "unless"):
+                        for g_j in range(scan_j + 1, n):
+                            if bisect_right(line_starts, tokens[g_j].start()-1) != cur_line_no:
+                                break
+                            if (
+                                values[g_j] == "ENV"
+                                and at(g_j + 1) == "["
+                                and resolve_ruby_key(g_j + 2) == resolved_key
+                                and at(g_j + 3) == "]"
+                            ):
+                                is_postfix_guard = True
+                                break
+                        if is_postfix_guard:
+                            break
+                    scan_j += 1
                 has_default = (
                     is_guard_before
                     or is_cmp_after
+                    or is_postfix_guard
                     or at(i+4) == "||"
                     or (at(i+4) == "." and at(i+5) in ("present?", "blank?", "nil?", "empty?", "presence"))
                 )
@@ -353,6 +429,39 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                 close_idx = i+3 if at(i+3) == ")" else find_closing_paren(i+1)
                 has_fallback_op = close_idx != -1 and at(close_idx + 1) in ("??", "?:")
                 has_default = token in ("env", "getenv") or has_fallback_op
+        elif lang == "elixir" and elixir_anon_wrappers and token in elixir_anon_wrappers and at(i+1) == "." and at(i+2) == "(":
+            # Direct anonymous wrapper call: `required_env.("KEY", "msg")` (ENV-040)
+            p_idx, w_has_def = elixir_anon_wrappers[token]
+            close_idx = find_closing_paren(i + 2)
+            if close_idx != -1:
+                # Split top-level args inside `(...)`
+                arg_starts: List[int] = [i + 3] if i + 3 < close_idx else []
+                depth = 0
+                for j in range(i + 3, close_idx):
+                    v = values[j]
+                    if v in ("(", "[", "{"):
+                        depth += 1
+                    elif v in (")", "]", "}"):
+                        depth -= 1
+                    elif depth == 0 and v == ",":
+                        arg_starts.append(j + 1)
+                if p_idx < len(arg_starts) and is_literal(arg_starts[p_idx]):
+                    refs.append(EnvReference(
+                        values[arg_starts[p_idx]][1:-1], path,
+                        bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                        "elixir", has_default=w_has_def,
+                    ))
+                    continue
+        elif lang == "elixir" and elixir_anon_wrappers and is_literal(i) and at(i+1) == "|" and at(i+2) == ">" and at(i+3) in elixir_anon_wrappers and at(i+4) == "." and at(i+5) == "(":
+            # Pipe into anonymous wrapper: `"KEY" |> required_env.("msg")` (ENV-040)
+            p_idx, w_has_def = elixir_anon_wrappers[values[i + 3]]
+            if p_idx == 0:
+                refs.append(EnvReference(
+                    values[i][1:-1], path,
+                    bisect_right(line_starts, tokens[i].start()-1) + line_offset,
+                    "elixir", has_default=w_has_def,
+                ))
+                continue
         elif lang == "elixir" and token == "Map" and at(i+1) == "." and at(i+2) in ("get", "fetch", "fetch!") and at(i+3) == "(":
             # Elixir System.get_env/0 map lookup: Map.get(env, "KEY", default) / Map.fetch!(env, "KEY") (ENV-082)
             if at(i+4) == "env" and at(i+5) == "," and is_literal(i+6) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", values[i+6][1:-1]):
@@ -415,11 +524,63 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                 if resolved_key is None or at(i+5) not in (",", ")"):
                     continue
                 if lang == "elixir":
+                    method_name = at(i+2)
                     if at(i+5) == ",":
                         has_default = True
-                    elif at(i+5) == ")" and at(i+6) == "||":
-                        # System.get_env("KEY") || raise ... is required, not defaulted (ENV-039).
-                        has_default = at(i+7) not in ("raise", "throw", "exit")
+                    elif method_name == "get_env":
+                        close_p = i + 5 if at(i+5) == ")" else find_closing_paren(i+3)
+                        if close_p != -1 and at(close_p + 1) == "||":
+                            # System.get_env("KEY") || raise ... is required, not defaulted (ENV-039).
+                            has_default = at(close_p + 2) not in ("raise", "throw", "exit")
+                        # Conditional / nil guard: `if System.get_env("VAR") do`, `System.get_env("VAR") == nil`, `is_nil(System.get_env("VAR"))` (ENV-102)
+                        if not has_default:
+                            if i > 0 and values[i - 1] in ("if", "unless", "!", "not"):
+                                has_default = True
+                            elif i >= 2 and values[i - 1] == "(" and values[i - 2] in ("is_nil", "if", "unless"):
+                                has_default = True
+                            elif close_p != -1 and (
+                                (at(close_p + 1) == "=" and at(close_p + 2) == "=")
+                                or (at(close_p + 1) == "!" and at(close_p + 2) == "=")
+                                or (at(close_p + 1) == "&" and at(close_p + 2) == "&")
+                                or at(close_p + 1) in ("in", "and")
+                            ):
+                                has_default = True
+                        # `case System.get_env("VAR") do nil -> default/no-op ... end` (ENV-030)
+                        if not has_default and close_p != -1 and at(close_p + 1) == "do":
+                            is_case = any(
+                                values[back] == "case"
+                                for back in range(max(0, i - 3), i)
+                            )
+                            if is_case:
+                                depth = 1
+                                c_j = close_p + 2
+                                while c_j < n and depth > 0:
+                                    tok_j = values[c_j]
+                                    if tok_j in ("do", "fn"):
+                                        depth += 1
+                                    elif tok_j == "end":
+                                        depth -= 1
+                                    elif depth == 1 and tok_j == "nil" and at(c_j + 1) == "->":
+                                        # Scan nil branch body until next clause (`->`) or `end`
+                                        b_j = c_j + 2
+                                        b_depth = 0
+                                        branch_tokens: List[str] = []
+                                        while b_j < n:
+                                            bt = values[b_j]
+                                            if bt in ("do", "fn"):
+                                                b_depth += 1
+                                            elif bt == "end":
+                                                if b_depth == 0:
+                                                    break
+                                                b_depth -= 1
+                                            elif b_depth == 0 and at(b_j + 1) == "->":
+                                                break
+                                            branch_tokens.append(bt)
+                                            b_j += 1
+                                        if not any(bt in ("raise", "throw", "exit") for bt in branch_tokens):
+                                            has_default = True
+                                        break
+                                    c_j += 1
                 else:
                     has_default = at(i+5) == ")" and at(i+6) in ("||", "?:")
                 refs.append(EnvReference(

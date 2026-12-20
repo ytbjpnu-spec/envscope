@@ -919,5 +919,253 @@ class TestBacklogHardening(unittest.TestCase):
             self.assertEqual(len(findings), 0)
 
 
+    def test_elixir_case_nil_guards_anon_wrappers_and_release_builtins(self) -> None:
+        """ENV-030, ENV-040 & ENV-102: Elixir case nil default/raise, anonymous wrappers/pipes, if/nil guards, and OTP release built-ins."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            (root / "config" / "runtime.exs").write_text(
+                'import Config\n'
+                'required_env = fn key, msg ->\n'
+                '  System.get_env(key) || raise msg\n'
+                'end\n'
+                'opt_env = fn key -> System.get_env(key, "fallback") end\n'
+                'secret = case System.get_env("OPTIONAL_SECRET") do\n'
+                '  nil -> :crypto.strong_rand_bytes(32)\n'
+                '  val -> val\n'
+                'end\n'
+                'strict = case System.get_env("REQUIRED_CASE_KEY") do\n'
+                '  nil -> raise "missing"\n'
+                '  val -> val\n'
+                'end\n'
+                'if System.get_env("PHX_SERVER") do\n'
+                '  config :app, server: true\n'
+                'end\n'
+                'if System.get_env("RELEASE_NAME") == nil do\n'
+                '  :ok\n'
+                'end\n'
+                'if System.get_env("FEATURE_FLAG") != nil do\n'
+                '  :ok\n'
+                'end\n'
+                'a = required_env.("ANON_WRAPPER_KEY", "missing")\n'
+                'b = "PIPE_WRAPPER_KEY" |> required_env.("missing")\n'
+                'c = opt_env.("OPT_WRAPPER_KEY")\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("OPTIONAL_SECRET", by_name)
+            self.assertTrue(by_name["OPTIONAL_SECRET"].has_default)
+            self.assertIn("REQUIRED_CASE_KEY", by_name)
+            self.assertFalse(by_name["REQUIRED_CASE_KEY"].has_default)
+            self.assertIn("PHX_SERVER", by_name)
+            self.assertTrue(by_name["PHX_SERVER"].has_default)
+            self.assertIn("FEATURE_FLAG", by_name)
+            self.assertTrue(by_name["FEATURE_FLAG"].has_default)
+            self.assertNotIn("RELEASE_NAME", by_name)
+            self.assertIn("ANON_WRAPPER_KEY", by_name)
+            self.assertFalse(by_name["ANON_WRAPPER_KEY"].has_default)
+            self.assertIn("PIPE_WRAPPER_KEY", by_name)
+            self.assertFalse(by_name["PIPE_WRAPPER_KEY"].has_default)
+            self.assertIn("OPT_WRAPPER_KEY", by_name)
+            self.assertTrue(by_name["OPT_WRAPPER_KEY"].has_default)
+
+    def test_gha_local_env_github_env_and_secrets_severity(self) -> None:
+        """ENV-087 & ENV-095: Suppress workflow/job env: and $GITHUB_ENV locals; secrets.* is non-blocking warning."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "docker.yml").write_text(
+                "name: Docker\n"
+                "env:\n"
+                "  IMAGE: ghcr.io/org/app\n"
+                "  IMAGE_VENDOR: org\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                '      - run: echo "PLATFORM_PAIR=linux/amd64" >> "$GITHUB_ENV"\n'
+                "      - run: echo ${{ env.IMAGE }} ${{ env.IMAGE_VENDOR }} ${{ env.PLATFORM_PAIR }}\n"
+                "      - run: echo ${{ secrets.DOCKERHUB_TOKEN }} ${{ vars.EXTERNAL_VAR }}\n",
+                encoding="utf-8",
+            )
+            (root / ".env.example").write_text("APP_PORT=8080\n", encoding="utf-8")
+            (root / "app.py").write_text('import os\nos.getenv("APP_PORT")\n', encoding="utf-8")
+            report = run_audit(root)
+            by_var = {f.variable: f for f in report.findings if f.rule_id == "DRF001"}
+            self.assertNotIn("IMAGE", by_var)
+            self.assertNotIn("IMAGE_VENDOR", by_var)
+            self.assertNotIn("PLATFORM_PAIR", by_var)
+            self.assertIn("DOCKERHUB_TOKEN", by_var)
+            self.assertEqual(by_var["DOCKERHUB_TOKEN"].severity, "warning")
+            self.assertIn("EXTERNAL_VAR", by_var)
+            self.assertEqual(by_var["EXTERNAL_VAR"].severity, "error")
+
+    def test_js_ts_vite_loadenv_multiline_nullish_and_wrappers(self) -> None:
+        """ENV-088, ENV-091 & ENV-093: Vite loadEnv destructuring, multiline ??, typed ProcessEnv, mapping objects & local wrappers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "vite.config.ts").write_text(
+                "const {\n"
+                "  HUGEICONS_ICON_STYLE: iconStyle = 'free-stroke-rounded',\n"
+                "  VITE_REQUIRED_TOKEN,\n"
+                "} = loadEnv(mode, process.cwd(), 'HUGEICONS_ICON_');\n",
+                encoding="utf-8",
+            )
+            (root / "client.ts").write_text(
+                "export const API_URL =\n"
+                "  import.meta.env.VITE_API_URL\n"
+                '  ?? "http://localhost:8000";\n',
+                encoding="utf-8",
+            )
+            (root / "config.ts").write_text(
+                "function int(key: string, fallback: number): number {\n"
+                "  return Number(process.env[key] ?? fallback);\n"
+                "}\n"
+                "const bool = (name: string, def = false) => process.env[name] === 'true' || def;\n"
+                "export const PORT = int('APP_PORT', 3000);\n"
+                "export const DEBUG = bool('APP_DEBUG');\n"
+                "const ENV_NAMES = { token: 'ANALYTICS_TOKEN', host: 'ANALYTICS_HOST' } as const;\n"
+                "export function readAnalytics(env: NodeJS.ProcessEnv = process.env) {\n"
+                "  const direct = env.DIRECT_INJECTED_KEY;\n"
+                "  return env[ENV_NAMES['token']];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("HUGEICONS_ICON_STYLE", by_name)
+            self.assertTrue(by_name["HUGEICONS_ICON_STYLE"].has_default)
+            self.assertIn("VITE_REQUIRED_TOKEN", by_name)
+            self.assertFalse(by_name["VITE_REQUIRED_TOKEN"].has_default)
+            self.assertIn("VITE_API_URL", by_name)
+            self.assertTrue(by_name["VITE_API_URL"].has_default)
+            self.assertIn("APP_PORT", by_name)
+            self.assertTrue(by_name["APP_PORT"].has_default)
+            self.assertIn("APP_DEBUG", by_name)
+            self.assertTrue(by_name["APP_DEBUG"].has_default)
+            self.assertIn("ANALYTICS_TOKEN", by_name)
+            self.assertIn("ANALYTICS_HOST", by_name)
+            self.assertIn("DIRECT_INJECTED_KEY", by_name)
+
+    def test_dockerfile_heredoc_shell_cmd_and_static_env_default(self) -> None:
+        """ENV-089, ENV-092 & ENV-094: Dockerfile BuildKit heredoc, shell-form CMD expansion, and static ENV container default."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Dockerfile").write_text(
+                "FROM python:3.12\n"
+                "ENV GUESTROLL_DEPLOY=docker\n"
+                "COPY <<'ENTRYPOINT' /usr/local/bin/entrypoint\n"
+                "#!/bin/sh\n"
+                'if [ "${RUN_MIGRATIONS:-false}" = "true" ]; then\n'
+                '  echo "${APP_KEY}"\n'
+                "fi\n"
+                "ENTRYPOINT\n"
+                "CMD exec uvicorn app:app --port ${PORT:-8000}\n",
+                encoding="utf-8",
+            )
+            (root / "app.ts").write_text("export const mode = process.env.GUESTROLL_DEPLOY;\n", encoding="utf-8")
+            (root / ".env.example").write_text("APP_KEY=placeholder\nPORT=8000\n", encoding="utf-8")
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("RUN_MIGRATIONS", by_name)
+            self.assertTrue(by_name["RUN_MIGRATIONS"].has_default)
+            self.assertIn("APP_KEY", by_name)
+            self.assertIn("PORT", by_name)
+            self.assertTrue(by_name["PORT"].has_default)
+
+            report = run_audit(root)
+            by_var = {f.variable: f for f in report.findings if f.rule_id == "DRF001"}
+            self.assertIn("GUESTROLL_DEPLOY", by_var)
+            self.assertEqual(by_var["GUESTROLL_DEPLOY"].severity, "warning")
+
+    def test_python_injected_mapping_and_module_constants(self) -> None:
+        """ENV-090: Python injected Mapping[str, str] env object with module-level constant keys."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "settings.py").write_text(
+                "from collections.abc import Mapping\n"
+                'DB_PASS_FILE_ENV = "NEUROMESH_DATABASE_PASSWORD_FILE"\n'
+                'ALLOWED_ORIGIN_ENV = "AETHERGRID_PUBLIC_ALLOWED_ORIGIN"\n'
+                "def load(env: Mapping[str, str], environment: Mapping[str, str] | None = None):\n"
+                "    p = env.get(DB_PASS_FILE_ENV)\n"
+                "    o = environment.get(ALLOWED_ORIGIN_ENV, '') if environment else ''\n"
+                "    return p, o\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertIn("NEUROMESH_DATABASE_PASSWORD_FILE", names)
+            self.assertIn("AETHERGRID_PUBLIC_ALLOWED_ORIGIN", names)
+
+    def test_go_deprecation_guard_local_wrappers_and_githooks_ignore(self) -> None:
+        """ENV-096, ENV-097 & ENV-098: Go strings.TrimSpace guard, local env wrappers, and .githooks/ ignore."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".githooks").mkdir()
+            (root / ".githooks" / "post-commit").write_text(
+                '#!/bin/sh\nif [ -n "${INTERNAL_HOOK_FLAG:-}" ]; then exit 0; fi\n',
+                encoding="utf-8",
+            )
+            (root / "config.go").write_text(
+                'package config\n'
+                'import ("os"; "strings")\n'
+                'func readBool(name string, def bool) bool {\n'
+                '    v := strings.TrimSpace(os.Getenv(name))\n'
+                '    if v == "" { return def }\n'
+                '    return v == "true"\n'
+                '}\n'
+                'func Load() {\n'
+                '    if strings.TrimSpace(os.Getenv("OLD_DEPRECATED_FLAG")) != "" {\n'
+                '        println("deprecated")\n'
+                '    }\n'
+                '    _ = readBool("ENABLE_EMBEDDED_DASHBOARD", false)\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertNotIn("INTERNAL_HOOK_FLAG", by_name)
+            self.assertIn("OLD_DEPRECATED_FLAG", by_name)
+            self.assertTrue(by_name["OLD_DEPRECATED_FLAG"].has_default)
+            self.assertIn("ENABLE_EMBEDDED_DASHBOARD", by_name)
+            self.assertTrue(by_name["ENABLE_EMBEDDED_DASHBOARD"].has_default)
+
+    def test_shell_existence_guard_ld_preload_ruby_postfix_and_rabbitmq_guest(self) -> None:
+        """ENV-099, ENV-100 & ENV-101: Shell ${VAR+x} & LD_PRELOAD, Ruby postfix if guard, and RabbitMQ guest:guest."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "entrypoint").write_text(
+                '#!/bin/sh\n'
+                'if [ -z "${LD_PRELOAD+x}" ]; then echo ok; fi\n'
+                'if [ -z "${CUSTOM_FLAG+x}" ]; then echo ok; fi\n',
+                encoding="utf-8",
+            )
+            (root / "puma.rb").write_text(
+                'pidfile ENV["PIDFILE"] if ENV["PIDFILE"]\n'
+                'port ENV["REQUIRED_PORT"]\n',
+                encoding="utf-8",
+            )
+            (root / ".env.example").write_text(
+                "RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672\n"
+                "PROD_RABBITMQ_URL=amqp://produser:s3cr3tP4ss!@mq.company.com:5672\n"
+                "REQUIRED_PORT=3000\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertNotIn("LD_PRELOAD", by_name)
+            self.assertIn("CUSTOM_FLAG", by_name)
+            self.assertTrue(by_name["CUSTOM_FLAG"].has_default)
+            pid_refs = [r for r in refs if r.name == "PIDFILE"]
+            self.assertTrue(pid_refs and all(r.has_default for r in pid_refs))
+            self.assertFalse(by_name["REQUIRED_PORT"].has_default)
+
+            report = run_audit(root)
+            sec_vars = {f.variable for f in report.findings if f.rule_id == "SEC001"}
+            self.assertNotIn("RABBITMQ_URL", sec_vars)
+            self.assertIn("PROD_RABBITMQ_URL", sec_vars)
+
 if __name__ == "__main__":
     unittest.main()

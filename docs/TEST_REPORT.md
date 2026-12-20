@@ -51,3 +51,8 @@
 - Local `PYTHONPATH=src python3 -m unittest discover -s tests -v`: 69/69 passed (62 existing + 7 new test methods in `tests/test_backlog_hardening.py` covering `ENV-034`, `ENV-057`, `ENV-066`, `ENV-076`–`ENV-086`).
 - CLI smoke (`--version`, `scan . --format json`, `check . --format json`, `diff`, `sync`): all passed (exit code 0).
 - No network calls are needed by scanner tests. CI has not run on these unreleased local commits.
+
+## 2026-12-21 — Multi-language wrappers, guards, Dockerfile heredocs & CI/security regression suite
+- Local `PYTHONPATH=src python3 -m unittest discover -s tests -v`: 76/76 passed (69 existing + 7 new test methods in `tests/test_backlog_hardening.py` covering 18 backlog items).
+- CLI smoke (`--version`, `scan . --exclude-tests`, `check . --exclude-tests`): all passed (exit code 0).
+- No network calls are needed by scanner tests. CI has not run on these unreleased local commits.

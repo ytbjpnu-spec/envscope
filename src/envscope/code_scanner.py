@@ -12,6 +12,7 @@ from envscope.models import EnvReference
 
 DEFAULT_IGNORE_DIRS: Set[str] = {
     ".git",
+    ".githooks",
     ".hg",
     ".svn",
     ".venv",
@@ -90,6 +91,10 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "GOOS", "GOARCH", "GOPROXY", "GOSUMDB",
     # Erlang & C/C++ toolchain built-ins (ENV-064)
     "ERL_FLAGS", "CC", "CXX", "CPATH",
+    # POSIX dynamic linker built-ins (ENV-099)
+    "LD_PRELOAD", "LD_LIBRARY_PATH",
+    # Elixir/OTP release launcher built-ins (ENV-102)
+    "RELEASE_NAME", "RELEASE_ROOT", "RELEASE_VSN", "RELEASE_TMP",
 }
 
 TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e", "testchild", "testutil", "testutils", "testhelpers", "proxytest"}
@@ -414,6 +419,20 @@ def scan_python_source(
             for arg_node, default_node in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
                 if default_node is not None and _is_os_environ_expr(default_node):
                     aliases.add(arg_node.arg)
+            # Injected Mapping[str, str] env parameters (ENV-090)
+            all_fn_args = pos_args + list(fn.args.kwonlyargs)
+            for arg_node in all_fn_args:
+                if arg_node.arg in ("env", "environ", "environment") and arg_node.annotation is not None:
+                    ann_src = ast.unparse(arg_node.annotation) if hasattr(ast, "unparse") else ""
+                    if any(tok in ann_src for tok in ("Mapping", "MutableMapping", "_Environ", "dict[str, str]", "Dict[str, str]")):
+                        aliases.add(arg_node.arg)
+            # Local rebinding like `source = env or os.environ` or `env = os.environ if env is None else env` (ENV-090)
+            for inner in ast.walk(fn):
+                if isinstance(inner, ast.Assign) and len(inner.targets) == 1 and isinstance(inner.targets[0], ast.Name):
+                    rhs = inner.value
+                    has_os_env = any(_is_os_environ_expr(sub) for sub in ast.walk(rhs))
+                    if has_os_env:
+                        aliases.add(inner.targets[0].id)
             if aliases:
                 func_env_aliases[fn] = aliases
             local_map: Dict[str, List[str]] = {}
@@ -656,7 +675,23 @@ def _scan_js_ts(text: str, file_path: str, source_kind: str, include_builtins: b
     refs: List[EnvReference] = []
     vite_builtins = {"DEV", "PROD", "MODE", "BASE_URL", "SSR"}
     fallback = re.compile(r"""^\s*(?:\?\?|\|\|)\s*(?:["'][^"'\n]*["']|(?:true|false)\b|[-+]?\d+(?:\.\d+)?\b)""")
-    for line_no, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+
+    def _has_fallback_after(idx: int, col_end: int) -> bool:
+        tail = lines[idx][col_end:]
+        if fallback.match(tail):
+            return True
+        # Multiline nullish/OR default on next non-empty line (ENV-091)
+        if tail.strip() == "" or tail.strip().startswith("//"):
+            for nxt in lines[idx + 1:idx + 4]:
+                ns = nxt.strip()
+                if not ns or ns.startswith("//"):
+                    continue
+                return bool(fallback.match(ns))
+        return False
+
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
         if line.lstrip().startswith(("//", "/*", "*")):
             continue
         for pat in JS_PATTERNS:
@@ -665,49 +700,153 @@ def _scan_js_ts(text: str, file_path: str, source_kind: str, include_builtins: b
                 if not include_builtins and m.group(0).startswith("import.meta.env.") and name in vite_builtins:
                     continue
                 refs.append(EnvReference(name, file_path, line_no, source_kind,
-                                         has_default=bool(fallback.match(line[m.end():]))))
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        stripped = line.lstrip()
-        if stripped.startswith("//") or stripped.startswith("/*"):
+                                         has_default=_has_fallback_after(idx, m.end())))
+
+    # Single-line and multiline destructuring from process.env / import.meta.env / Bun.env / Vite loadEnv() (ENV-088)
+    destructure_re = re.compile(
+        r"(?:const|let|var)\s*\{([^}]+)\}\s*=\s*(?:process\.env|import\.meta\.env|Bun\.env|loadEnv\s*\([^)]*\))",
+        re.S,
+    )
+    for match in destructure_re.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        if text[line_start:match.start()].lstrip().startswith(("//", "/*", "*")):
             continue
-        for match in JS_DESTRUCTURE_PATTERN.finditer(line):
-            body = match.group(1)
-            for item_match in JS_DESTRUCTURE_ITEM_PATTERN.finditer(body):
-                name = item_match.group(1)
-                if not include_builtins and "import.meta.env" in match.group(0) and name in vite_builtins:
-                    continue
-                raw_default = item_match.group(2)
-                has_default = raw_default is not None
-                default_val = raw_default.strip().strip("'\"") if raw_default else None
-                refs.append(
-                    EnvReference(
-                        name=name,
-                        file_path=file_path,
-                        line=line_no,
-                        source_kind=source_kind,
-                        has_default=has_default,
-                        default_value=default_val,
-                    )
+        body_start_line = text.count("\n", 0, match.start(1)) + 1
+        body = match.group(1)
+        # Strip comment lines inside destructure body without shifting line numbers
+        cleaned_body = "\n".join(
+            "" if bl.lstrip().startswith(("//", "/*", "*")) else bl
+            for bl in body.splitlines()
+        )
+        for item_match in JS_DESTRUCTURE_ITEM_PATTERN.finditer(cleaned_body):
+            name = item_match.group(1)
+            if not include_builtins and "import.meta.env" in match.group(0) and name in vite_builtins:
+                continue
+            raw_default = item_match.group(2)
+            has_default = raw_default is not None
+            default_val = raw_default.strip().strip("'\"") if raw_default else None
+            item_line = body_start_line + cleaned_body.count("\n", 0, item_match.start())
+            refs.append(
+                EnvReference(
+                    name=name,
+                    file_path=file_path,
+                    line=item_line,
+                    source_kind=source_kind,
+                    has_default=has_default,
+                    default_value=default_val,
                 )
-    # Detect injected `env = process.env` parameter aliases (ENV-059)
-    param_aliases = set(re.findall(r"\b([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*process\.env\b", text))
+            )
+
+    # Detect injected `env = process.env`, `env: NodeJS.ProcessEnv = process.env`, or `env: NodeJS.ProcessEnv` (ENV-059, ENV-093)
+    param_aliases = set(
+        re.findall(r"\b([a-zA-Z_$][a-zA-Z0-9_$]*)(?:\s*:\s*[^=,)\n]+)?\s*=\s*process\.env\b", text)
+    )
+    param_aliases.update(
+        re.findall(r"\b([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:\s*(?:NodeJS\.)?ProcessEnv\b", text)
+    )
+    seen_all = {(r.name, r.line) for r in refs}
     if param_aliases:
         alias_alt = "|".join(re.escape(a) for a in sorted(param_aliases))
         alias_pats = [
             re.compile(rf"\b(?:{alias_alt})\.([A-Z][A-Z0-9_]{{1,}})\b"),
             re.compile(rf"""\b(?:{alias_alt})\[['"]([A-Z][A-Z0-9_]{{1,}})['"]\]"""),
         ]
-        seen_alias = {(r.name, r.line) for r in refs}
-        for line_no, line in enumerate(text.splitlines(), 1):
+        for idx, line in enumerate(lines):
+            line_no = idx + 1
             if line.lstrip().startswith(("//", "/*", "*")):
                 continue
             for pat in alias_pats:
                 for m in pat.finditer(line):
                     name = m.group(1)
-                    if (name, line_no) not in seen_alias:
-                        seen_alias.add((name, line_no))
+                    if (name, line_no) not in seen_all:
+                        seen_all.add((name, line_no))
                         refs.append(EnvReference(name, file_path, line_no, source_kind,
-                                                 has_default=bool(fallback.match(line[m.end():]))))
+                                                 has_default=_has_fallback_after(idx, m.end())))
+
+    # Detect mapping object lookup `env[ENV_NAMES[field]]` / `process.env[ENV_NAMES[...]]` (ENV-093)
+    env_sources_re = "|".join([r"process\.env"] + [re.escape(a) for a in sorted(param_aliases)])
+    mapped_objs = set(re.findall(rf"(?:{env_sources_re})\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\[", text))
+    for obj_name in sorted(mapped_objs):
+        obj_m = re.search(rf"\b(?:const|let|var)\s+{re.escape(obj_name)}(?:\s*:[^=]+)?\s*=\s*\{{([^}}]+)\}}", text, re.S)
+        if not obj_m:
+            continue
+        obj_body = obj_m.group(1)
+        obj_base_line = text.count("\n", 0, obj_m.start(1)) + 1
+        for vm in re.finditer(r"""['"]([A-Z][A-Z0-9_]{2,})['"]""", obj_body):
+            key = vm.group(1)
+            lno = obj_base_line + obj_body.count("\n", 0, vm.start())
+            if (key, lno) not in seen_all:
+                seen_all.add((key, lno))
+                refs.append(EnvReference(key, file_path, lno, source_kind, has_default=True))
+
+    # Detect single-file JS/TS local wrapper helpers delegating a param to process.env[param] (ENV-093)
+    js_helpers: Dict[str, Tuple[int, bool]] = {}
+    fn_decl_re = re.compile(
+        r"(?:function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)(?:\s*<[^>]*>)?\s*\(([^)]*)\)|"
+        r"(?:const|let)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*(?:<[^>]*>\s*)?\(([^)]*)\)(?:\s*:[^=\n]+)?\s*=>)"
+    )
+    for fm in fn_decl_re.finditer(text):
+        fn_name = fm.group(1) or fm.group(3)
+        raw_params = fm.group(2) if fm.group(1) else fm.group(4)
+        if not fn_name or not raw_params:
+            continue
+        param_items = _split_top_level_commas(raw_params)
+        param_names: List[str] = []
+        has_opt_param = False
+        for pi in param_items:
+            p_clean = pi.strip()
+            if "=" in p_clean or "?" in p_clean.split(":")[0]:
+                has_opt_param = True
+            pm = re.match(r"([a-zA-Z_$][a-zA-Z0-9_$]*)", p_clean)
+            param_names.append(pm.group(1) if pm else "")
+        # Extract body snippet (up to matching brace or next 600 chars)
+        body_start = fm.end()
+        brace_pos = text.find("{", body_start, min(len(text), body_start + 80))
+        if brace_pos != -1:
+            depth = 1
+            pos = brace_pos + 1
+            while pos < len(text) and depth > 0 and pos - brace_pos < 4000:
+                ch = text[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                pos += 1
+            body = text[brace_pos:pos]
+        else:
+            nl = text.find("\n", body_start)
+            body = text[body_start:nl if nl != -1 else len(text)]
+        for p_idx, pname in enumerate(param_names):
+            if not pname:
+                continue
+            if re.search(rf"(?:{env_sources_re})\[\s*{re.escape(pname)}\s*\]", body):
+                body_has_def = has_opt_param or len(param_names) >= 2 or "??" in body or "||" in body
+                js_helpers[fn_name] = (p_idx, body_has_def)
+                break
+
+    if js_helpers:
+        helper_alt = "|".join(re.escape(h) for h in sorted(js_helpers, key=len, reverse=True))
+        call_re = re.compile(rf"(?<![.\w$])({helper_alt})\s*(?:<[^>]*>)?\s*\(([^)\n]+)\)")
+        for idx, line in enumerate(lines):
+            line_no = idx + 1
+            ls = line.lstrip()
+            if ls.startswith(("//", "/*", "*", "function ", "export function ")):
+                continue
+            for cm in call_re.finditer(line):
+                hname = cm.group(1)
+                prefix_before = line[:cm.start()].rstrip()
+                if prefix_before.endswith(("function", "const", "let", "var")):
+                    continue
+                k_idx, h_has_def = js_helpers[hname]
+                args = _split_top_level_commas(cm.group(2))
+                if k_idx < len(args):
+                    am = re.fullmatch(r"""\s*['"]([A-Z][A-Z0-9_]{2,})['"]\s*""", args[k_idx])
+                    if am:
+                        key = am.group(1)
+                        if (key, line_no) not in seen_all:
+                            seen_all.add((key, line_no))
+                            call_has_def = h_has_def or len(args) > k_idx + 1
+                            refs.append(EnvReference(key, file_path, line_no, source_kind, has_default=call_has_def))
     return refs
 
 
@@ -845,7 +984,10 @@ def _extract_go_structs(text: str) -> Tuple[str, Dict[str, List[Tuple[str, bool,
 def _go_has_empty_fallback(lines: List[str], idx: int) -> bool:
     """Detect `if v == ""`, `if len(v) == 0`, `if !ok`, or inline empty checks after os.Getenv (ENV-034)."""
     line = lines[idx]
-    if re.search(r'os\.Getenv\([^)]+\)\s*(?:==|!=)\s*""', line):
+    if (
+        re.search(r'os\.Getenv\([^)]+\)\s*(?:==|!=)\s*""', line)
+        or re.search(r'\bif\b.*os\.Getenv\([^)]+\).*(?:(?:==|!=)\s*""|(?:==|>)\s*0)', line)
+    ):
         return True
     am = _GO_ASSIGN_GETENV_RE.search(line)
     if not am:
@@ -997,6 +1139,63 @@ def _scan_go(
                 if (full_key, proc_line) not in seen:
                     seen.add((full_key, proc_line))
                     refs.append(EnvReference(name=full_key, file_path=file_path, line=proc_line, source_kind="go", has_default=fdef))
+
+    # 5. Single-file Go local env wrapper helpers: `func readBool(name string, def bool) ... os.Getenv(name)` (ENV-098)
+    go_helpers: Dict[str, Tuple[int, bool]] = {}
+    for fm in re.finditer(r"\bfunc\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)[^{]*\{", text):
+        fn_name = fm.group(1)
+        raw_params = fm.group(2).strip()
+        if not raw_params:
+            continue
+        param_names: List[str] = []
+        for pitem in _split_top_level_commas(raw_params):
+            pm = re.match(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)\b", pitem)
+            if pm:
+                param_names.append(pm.group(1))
+        if not param_names:
+            continue
+        depth = 1
+        pos = fm.end()
+        while pos < len(text) and depth > 0 and pos - fm.end() < 4000:
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            pos += 1
+        body = text[fm.end():pos]
+        for p_idx, pname in enumerate(param_names):
+            if re.search(rf"\bos\.(?:Getenv|LookupEnv)\(\s*{re.escape(pname)}\s*\)", body):
+                body_has_def = len(param_names) >= 2 or '== ""' in body or "!ok" in body
+                go_helpers[fn_name] = (p_idx, body_has_def)
+                break
+
+    if go_helpers:
+        h_alt = "|".join(re.escape(h) for h in sorted(go_helpers, key=len, reverse=True))
+        go_call_re = re.compile(rf"(?<![.\w])({h_alt})\s*\(([^)\n]+)\)")
+        for idx, line in enumerate(lines):
+            line_no = idx + 1
+            ls = line.lstrip()
+            if ls.startswith(("//", "/*", "func ")):
+                continue
+            for cm in go_call_re.finditer(line):
+                hname = cm.group(1)
+                k_idx, h_has_def = go_helpers[hname]
+                args = _split_top_level_commas(cm.group(2))
+                if k_idx < len(args):
+                    arg_s = args[k_idx].strip()
+                    resolved_k: str | None = None
+                    lm = re.fullmatch(r'"([A-Z][A-Z0-9_]{1,})"', arg_s)
+                    if lm:
+                        resolved_k = lm.group(1)
+                    elif arg_s in local_consts:
+                        resolved_k = local_consts[arg_s]
+                    elif arg_s in local_vars:
+                        resolved_k = local_vars[arg_s]
+                    if resolved_k and (resolved_k, line_no) not in seen:
+                        seen.add((resolved_k, line_no))
+                        call_has_def = h_has_def or len(args) > k_idx + 1 or _go_has_empty_fallback(lines, idx)
+                        refs.append(EnvReference(name=resolved_k, file_path=file_path, line=line_no, source_kind="go", has_default=call_has_def))
 
     return refs
 
@@ -1170,7 +1369,7 @@ def _scan_template(text: str, file_path: str) -> List[EnvReference]:
             continue
         for m in SHELL_VAR_PATTERN.finditer(line):
             name = m.group(1)
-            has_default = m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "="))
+            has_default = m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "=", ":+", "+"))
             refs.append(EnvReference(name=name, file_path=file_path, line=line_no, source_kind="template", has_default=has_default))
     return refs
 
@@ -1216,7 +1415,7 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
             name = m.group(1)
             if name in locals_seen:
                 continue
-            has_default = m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "="))
+            has_default = m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "=", ":+", "+"))
             refs.append(EnvReference(name, file_path, line_no, "shell", has_default=has_default))
         if re.match(r"^\s*(?:if|for|while|until|case|function|unset)\b|^\s*\w+\s*\(\s*\)", line):
             prefix = False
@@ -1234,19 +1433,62 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
 
 
 def _scan_docker(text: str, file_path: str) -> List[EnvReference]:
-    """Only runtime ENV is part of the contract, never build-only ARG."""
+    """Scan runtime ENV, shell-form CMD/ENTRYPOINT (ENV-092), and BuildKit heredocs (ENV-089); ignore build-only ARG."""
     import shlex
     refs: List[EnvReference] = []
     logical = ""
     start = 1
+    heredoc_delim: str | None = None
+    heredoc_lines: List[str] = []
+    heredoc_start = 1
+    heredoc_re = re.compile(r"""^\s*(?:COPY|RUN)\b.*<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?""")
+
     for line_no, line in enumerate(text.splitlines(), 1):
+        if heredoc_delim is not None:
+            if line.strip() == heredoc_delim:
+                body_text = "\n".join(heredoc_lines)
+                for h_ref in _scan_shell(body_text, file_path):
+                    refs.append(
+                        EnvReference(
+                            name=h_ref.name,
+                            file_path=file_path,
+                            line=heredoc_start + h_ref.line - 1,
+                            source_kind="docker",
+                            has_default=h_ref.has_default,
+                        )
+                    )
+                heredoc_delim = None
+                heredoc_lines = []
+            else:
+                heredoc_lines.append(line)
+            continue
+
         if line.lstrip().startswith("#"):
             continue
         if not logical:
+            hm = heredoc_re.match(line)
+            if hm:
+                heredoc_delim = hm.group(1)
+                heredoc_lines = []
+                heredoc_start = line_no + 1
+                continue
             start = line_no
         logical += line.rstrip().removesuffix("\\") + " "
         if line.rstrip().endswith("\\"):
             continue
+
+        cmd_m = re.match(r"^\s*(?:CMD|ENTRYPOINT)\s+(.+)", logical, re.I)
+        if cmd_m:
+            cmd_body = cmd_m.group(1).strip()
+            logical = ""
+            # Only shell form (not JSON exec form `[...]`) expands shell variables (ENV-092)
+            if not cmd_body.startswith("["):
+                for sm in SHELL_VAR_PATTERN.finditer(cmd_body):
+                    sname = sm.group(1)
+                    has_def = sm.group(0)[2 + len(sname):].startswith((":-", "-", ":=", "=", ":+", "+"))
+                    refs.append(EnvReference(sname, file_path, start, "docker", has_default=has_def))
+            continue
+
         m = re.match(r"^\s*ENV\s+(.+)", logical, re.I)
         logical = ""
         if not m:
@@ -1312,13 +1554,66 @@ def _scan_logback_xml(text: str, rel_path: str) -> List[EnvReference]:
 
 
 def _scan_gha_yaml(text: str, rel_path: str) -> List[EnvReference]:
-    """Scan GitHub Actions workflow YAML while ignoring commented lines (ENV-076)."""
+    """Scan GitHub Actions workflow YAML while skipping workflow-local env:/GITHUB_ENV (ENV-087) and marking secrets.* non-blocking (ENV-095)."""
+    lines = text.splitlines()
+    local_env_keys: Set[str] = set()
+    in_env_block = False
+    env_indent = -1
+    gh_env_write_re = re.compile(r"""(?:echo|printf)\s+['"]?([A-Z][A-Z0-9_]{1,})=.*>>\s*['"]?\$\{?GITHUB_ENV\}?['"]?""")
+    gh_env_heredoc_re = re.compile(r"""<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\s*>>\s*['"]?\$\{?GITHUB_ENV\}?['"]?""")
+    gh_heredoc_delim: str | None = None
+
+    for line in lines:
+        stripped = line.strip()
+        if gh_heredoc_delim is not None:
+            if stripped == gh_heredoc_delim:
+                gh_heredoc_delim = None
+            else:
+                km = re.match(r"^([A-Z][A-Z0-9_]{1,})=", stripped)
+                if km:
+                    local_env_keys.add(km.group(1))
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if in_env_block:
+            if indent <= env_indent:
+                in_env_block = False
+            else:
+                km = re.match(r"^([A-Z][A-Z0-9_]{1,})\s*:", stripped)
+                if km:
+                    local_env_keys.add(km.group(1))
+                continue
+        if re.match(r"^(?:-\s+)?env\s*:\s*$", stripped):
+            in_env_block = True
+            env_indent = indent
+            continue
+        wm = gh_env_write_re.search(line)
+        if wm:
+            local_env_keys.add(wm.group(1))
+        hm = gh_env_heredoc_re.search(line)
+        if hm:
+            gh_heredoc_delim = hm.group(1)
+
+    gha_ns_pattern = re.compile(r"\$\{\{\s*(env|secrets|vars)\.([A-Z][A-Z0-9_]{1,})\s*\}\}")
     refs: List[EnvReference] = []
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    for line_no, line in enumerate(lines, start=1):
         if line.lstrip().startswith("#"):
             continue
-        for match in GHA_ENV_PATTERN.finditer(line):
-            refs.append(EnvReference(name=match.group(1), file_path=rel_path, line=line_no, source_kind="github_actions"))
+        for match in gha_ns_pattern.finditer(line):
+            ns, key = match.group(1), match.group(2)
+            if ns == "env" and key in local_env_keys:
+                continue
+            has_default = (ns == "secrets")
+            refs.append(
+                EnvReference(
+                    name=key,
+                    file_path=rel_path,
+                    line=line_no,
+                    source_kind="github_actions",
+                    has_default=has_default,
+                )
+            )
     return refs
 
 

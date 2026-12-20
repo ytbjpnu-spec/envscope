@@ -135,8 +135,9 @@ def run_audit(
             if var_name not in declared_names:
                 if all(r.is_static_declaration for r in refs):
                     continue
-                first_ref = refs[0]
-                all_have_defaults = all(r.has_default for r in refs)
+                has_static_decl = any(r.is_static_declaration for r in refs)
+                first_ref = next((r for r in refs if not r.is_static_declaration), refs[0])
+                all_have_defaults = has_static_decl or all(r.has_default for r in refs)
                 severity = "warning" if all_have_defaults else "error"
                 raw_findings.append(
                     Finding(

@@ -1,6 +1,6 @@
 # PROJECT_STATE.md
 
-- **Last Updated**: 2026-12-20
+- **Last Updated**: 2026-12-21
 - **Project Name**: `envscope`
 - **Current Version**: `0.2.0`
 - **License**: MIT
@@ -41,3 +41,4 @@
 - Python 1-arg `os.getenv`/`os.environ.get` optionality (`ENV-057`), Dockerfile static literal `ENV` suppression from `DRF001` (`ENV-066`), and `uv` toolchain built-in filtering (`ENV-078`).
 - GitHub Actions workflow comment filtering (`ENV-076`), Render Blueprint `render.yaml` `envVars` scanning (`ENV-077`), Varlock `.env.schema` template auto-discovery (`ENV-079`), and RFC 2606 example domain URL placeholder exemption in `SEC001` (`ENV-081`).
 - Elixir `System.get_env/0` map helper / `Map.get` / `env[...]` lookups (`ENV-082`), extensionless POSIX shell script shebang scanning (`ENV-083`), Kotlin 2.2 multi-dollar `@Value($$"${...}")` & Spring `@ConfigurationProperties` relaxed-binding extraction (`ENV-085`), and `*.tmpl.js` `envsubst` + commented Terraform template interpolation deduplication (`ENV-086`).
+- Multi-language wrapper, guard & container hardening (2026-12-21): Elixir `case System.get_env` `nil` default/no-op vs `raise` classification, Elixir anonymous wrapper & pipe detection, Elixir `if`/`unless`/`== nil`/`is_nil` guards & OTP launcher built-ins (`RELEASE_NAME`, `RELEASE_ROOT`), GitHub Actions workflow/job `env:` & `$GITHUB_ENV` suppression plus non-blocking `${{ secrets.* }}` handling, Vite `loadEnv()` multiline destructuring, JS/TS multiline `??`/`||` defaults, typed `ProcessEnv` & local JS/TS/Go wrappers, Dockerfile BuildKit heredoc & shell-form `CMD`/`ENTRYPOINT` scanning, container-level static `ENV` default downgrade, Python injected `Mapping[str, str]` env tracking, Go `strings.TrimSpace(os.Getenv(...))` guards, `.githooks/` ignore, shell `${VAR+x}` existence guards & `LD_PRELOAD` built-in filter, Ruby postfix `if`/`unless` guards, and RabbitMQ `amqp://guest:guest@...` dev default handling in `SEC001`.
