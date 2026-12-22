@@ -74,8 +74,68 @@ SAFE_URL_PASSWORDS = {
 }
 
 
+_AUTH_TOKEN_PREFIXES = (
+    "API_",
+    "AUTH_",
+    "ACCESS_",
+    "REFRESH_",
+    "SESSION_",
+    "SECRET_",
+    "BEARER_",
+    "OAUTH_",
+    "CSRF_",
+    "JWT_",
+    "ID_",
+    "VERIFY_",
+    "VERIFICATION_",
+    "RESET_",
+    "SIGNING_",
+    "WEBHOOK_",
+    "BOT_",
+    "GITHUB_",
+    "GITLAB_",
+    "SLACK_",
+    "DISCORD_",
+    "STRIPE_",
+    "OPENAI_",
+)
+
+_HYPHENATED_DEV_PLACEHOLDER_RE = re.compile(
+    r"^[a-z]+(?:[-_][a-z]+){1,}$"
+)
+_DEV_PLACEHOLDER_WORDS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "key",
+    "passphrase",
+    "dev",
+    "local",
+    "user",
+    "admin",
+    "test",
+    "demo",
+)
+
+_PEM_BLOCK_BODY_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----(.*?)-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+    re.S,
+)
+
+
 def is_sensitive_var_name(name: str) -> bool:
     upper = name.upper()
+    # LLM/context/rate-limit token count variables like MAX_TOKENS, AGENT_PROMPT_TARGET_TOKENS (ENV-119)
+    if (
+        upper == "TOKENS"
+        or upper.endswith(("_TOKENS", "_TOKEN_LIMIT", "_TOKEN_COUNT", "_TOKEN_BUDGET"))
+    ):
+        other_sensitive = any(tok != "TOKEN" and tok in upper for tok in SENSITIVE_NAME_TOKENS)
+        has_auth_prefix = any(upper.startswith(p) or f"_{p}" in upper for p in _AUTH_TOKEN_PREFIXES)
+        if not other_sensitive and not has_auth_prefix:
+            return False
     return any(tok in upper for tok in SENSITIVE_NAME_TOKENS)
 
 
@@ -83,7 +143,29 @@ def _looks_like_placeholder(value: str) -> bool:
     low = value.strip().lower()
     if not low:
         return True
-    return any(marker in low for marker in SAFE_PLACEHOLDER_MARKERS)
+    if any(marker in low for marker in SAFE_PLACEHOLDER_MARKERS):
+        return True
+    # Hyphenated/underscored lowercase English dev placeholders like `mindwendel-user-password` (ENV-117)
+    if _HYPHENATED_DEV_PLACEHOLDER_RE.fullmatch(low):
+        parts = re.split(r"[-_]", low)
+        if any(part in _DEV_PLACEHOLDER_WORDS for part in parts):
+            return True
+    return False
+
+
+def _is_placeholder_pem_block(value: str) -> bool:
+    """Return True if a PEM private key block contains only ellipsis or placeholder text (ENV-131)."""
+    normalized = value.replace("\\n", "\n")
+    match = _PEM_BLOCK_BODY_RE.search(normalized)
+    if not match:
+        return False
+    body = match.group(1).strip()
+    if not body:
+        return True
+    stripped_body = re.sub(r"[\s.…-]+", "", body)
+    if not stripped_body:
+        return True
+    return _looks_like_placeholder(body)
 
 
 def _is_rfc2606_safe_host(host: str) -> bool:
@@ -168,6 +250,31 @@ def audit_template_secrets(
         matched_known = False
         for label, pat in SECRET_VALUE_PATTERNS:
             if pat.search(val):
+                # Skip explicit template placeholders like `sk-replace-me-...` (ENV-120)
+                # and commented/uncommented PEM ellipsis blocks like `-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----` (ENV-131)
+                if label == "Private key block":
+                    if _is_placeholder_pem_block(val):
+                        matched_known = True
+                        break
+                elif any(
+                    m in val.lower()
+                    for m in (
+                        "your_",
+                        "your-",
+                        "replace_",
+                        "replace-",
+                        "changeme",
+                        "change_me",
+                        "change-me",
+                        "placeholder",
+                        "dummy",
+                        "xxx",
+                        "<",
+                        "${",
+                    )
+                ):
+                    matched_known = True
+                    break
                 findings.append(
                     Finding(
                         rule_id="SEC001",
@@ -209,8 +316,15 @@ def audit_template_secrets(
             (entry.name in rule_map and rule_map[entry.name].secret)
             or is_sensitive_var_name(entry.name)
         )
-        is_secret_file_path = entry.name.upper().endswith(("_FILE", "_PATH")) and (
-            val.startswith(("/", "./", "../", "~/")) or "/" in val
+        is_secret_file_path = (
+            "://" not in val
+            and " " not in val
+            and (
+                (
+                    entry.name.upper().endswith(("_FILE", "_PATH", "_CREDENTIALS", "_KEYFILE", "_CERT"))
+                    and (val.startswith(("/", "./", "../", "~/")) or "/" in val)
+                )
+            )
         )
         if is_secret_var and not is_secret_file_path and not _looks_like_placeholder(val):
             # High-entropy or non-trivial literal value inside a tracked template file

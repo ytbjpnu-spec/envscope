@@ -1167,5 +1167,136 @@ class TestBacklogHardening(unittest.TestCase):
             self.assertNotIn("RABBITMQ_URL", sec_vars)
             self.assertIn("PROD_RABBITMQ_URL", sec_vars)
 
+    def test_security_template_hygiene_batch(self) -> None:
+        """ENV-117, ENV-118, ENV-119, ENV-120, ENV-124, ENV-131: Template placeholder, comment, token count & credential path precision."""
+        text = (
+            "# N8N_API_KEY= # Production: secrets/n8n_api_key\n"
+            "UNCOMMENTED_SECRET= # set in prod vault\n"
+            "DB_PASSWORD=mindwendel-user-password\n"
+            "AGENT_PROMPT_TARGET_TOKENS=16000\n"
+            "MAX_OUTPUT_TOKENS=8192\n"
+            "# RUSTCHAT_OPENAI_API_KEY=sk-replace-me-with-your-openai-key\n"
+            "GOOGLE_APPLICATION_CREDENTIALS=./secrets/firebase-key.json\n"
+            '# PASSPORT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE KEY-----"\n'
+            "REAL_OPENAI_KEY=sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456\n"
+        )
+        entries, parse_findings = parse_dotenv_text(text, ".env.example", include_commented_templates=True)
+        self.assertEqual(parse_findings, [])
+        by_name = {e.name: e for e in entries}
+        self.assertEqual(by_name["N8N_API_KEY"].value, "")
+        self.assertEqual(by_name["UNCOMMENTED_SECRET"].value, "")
+
+        from envscope.security import audit_template_secrets, is_sensitive_var_name
+
+        self.assertFalse(is_sensitive_var_name("AGENT_PROMPT_TARGET_TOKENS"))
+        self.assertFalse(is_sensitive_var_name("MAX_OUTPUT_TOKENS"))
+        self.assertTrue(is_sensitive_var_name("API_TOKENS"))
+
+        sec_findings = audit_template_secrets(entries)
+        flagged_vars = {f.variable for f in sec_findings}
+        self.assertEqual(flagged_vars, {"REAL_OPENAI_KEY"})
+
+    def test_python_dict_subscript_not_environ_alias(self) -> None:
+        """ENV-107: Function calls passing os.environ do not turn the returned dict into an os.environ alias."""
+        src = (
+            "import os\n"
+            "def sync_pr():\n"
+            "    pull = fetch_pr(token=os.environ['GH_API_TOKEN'])\n"
+            "    env = os.environ.copy()\n"
+            "    return pull['html_url'], env['ACTUAL_ENV_KEY']\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sync.py").write_text(src, encoding="utf-8")
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertIn("GH_API_TOKEN", names)
+            self.assertIn("ACTUAL_ENV_KEY", names)
+            self.assertNotIn("html_url", names)
+
+    def test_ruby_lambda_wrappers_and_elixir_if_assign_guard(self) -> None:
+        """ENV-111 & ENV-116: Ruby lambda/Proc env wrappers and Elixir `if v = System.get_env(...)` guard."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app_config.rb").write_text(
+                'env_or = ->(key, fallback = nil) { ENV[key] || fallback }\n'
+                'jwt = env_or.call("RAILS_JWT_SECRET_KEY", "dev")\n'
+                'host = env_or.("APP_HOST", "localhost")\n',
+                encoding="utf-8",
+            )
+            (root / "runtime.exs").write_text(
+                'if cert = System.get_env("DATABASE_CERT_FILE") do\n'
+                '  IO.puts(cert)\n'
+                'end\n'
+                'if System.get_env("OPTIONAL_FLAG") do\n'
+                '  :ok\n'
+                'end\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("RAILS_JWT_SECRET_KEY", by_name)
+            self.assertTrue(by_name["RAILS_JWT_SECRET_KEY"].has_default)
+            self.assertIn("APP_HOST", by_name)
+            self.assertTrue(by_name["APP_HOST"].has_default)
+            self.assertIn("DATABASE_CERT_FILE", by_name)
+            self.assertTrue(by_name["DATABASE_CERT_FILE"].has_default)
+            self.assertIn("OPTIONAL_FLAG", by_name)
+            self.assertTrue(by_name["OPTIONAL_FLAG"].has_default)
+
+    def test_kotlin_local_wrappers_and_elvis_safe_call_optionality(self) -> None:
+        """ENV-112 & ENV-113: Kotlin local env()/envInt() wrappers and chained System.getenv() Elvis/orEmpty/comparison."""
+        kt = (
+            "private fun env(name: String, default: String = \"\"): String =\n"
+            "    System.getenv(name)?.trim()?.ifBlank { null } ?: default\n\n"
+            "private fun envInt(name: String, default: Int): Int =\n"
+            "    env(name, default.toString()).toIntOrNull() ?: default\n\n"
+            "fun load() {\n"
+            "    val host = env(\"APP_HOST\", \"0.0.0.0\")\n"
+            "    val port = envInt(\"APP_PORT\", 8080)\n"
+            "    val flag = System.getenv(\"ENABLE_METRICS\")?.lowercase() in setOf(\"1\", \"true\")\n"
+            "    val emptyOk = System.getenv(\"EXTRA_ORIGINS\").orEmpty()\n"
+            "    val elvis = System.getenv(\"WS_TIMEOUT\")?.toLongOrNull() ?: 30L\n"
+            "    val req = System.getenv(\"REQUIRED_SECRET\") ?: error(\"missing\")\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "ServerConfig.kt").write_text(kt, encoding="utf-8")
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            for opt_key in ("APP_HOST", "APP_PORT", "ENABLE_METRICS", "EXTRA_ORIGINS", "WS_TIMEOUT"):
+                self.assertIn(opt_key, by_name)
+                self.assertTrue(by_name[opt_key].has_default, f"{opt_key} should be optional")
+            self.assertIn("REQUIRED_SECRET", by_name)
+            self.assertFalse(by_name["REQUIRED_SECRET"].has_default)
+
+    def test_env_source_dir_scanned_and_rust_testing_and_hostname_builtin(self) -> None:
+        """ENV-104, ENV-105, ENV-127: Scan non-venv `env/` source dir, skip Rust `testing.rs`, ignore `HOSTNAME` builtin."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Non-virtualenv source dir named `env`
+            src_env = root / "lib" / "mydia" / "config" / "env"
+            src_env.mkdir(parents=True)
+            (src_env / "media_env.ex").write_text('System.get_env("MOVIES_PATH")\n', encoding="utf-8")
+            # Real virtualenv dir named `env` with pyvenv.cfg must still be skipped
+            venv_dir = root / "env"
+            venv_dir.mkdir()
+            (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            (venv_dir / "site.py").write_text('import os\nos.environ["VENV_SHOULD_SKIP"]\n', encoding="utf-8")
+            # Rust testing.rs + HOSTNAME builtin
+            rs_dir = root / "src"
+            rs_dir.mkdir()
+            (rs_dir / "testing.rs").write_text('let _ = std::env::var("TEST_ONLY_RS");\n', encoding="utf-8")
+            (rs_dir / "main.rs").write_text('let _ = std::env::var("HOSTNAME");\n', encoding="utf-8")
+
+            refs, _, _ = scan_repository(root, exclude_tests=True)
+            names = {r.name for r in refs}
+            self.assertIn("MOVIES_PATH", names)
+            self.assertNotIn("VENV_SHOULD_SKIP", names)
+            self.assertNotIn("TEST_ONLY_RS", names)
+            self.assertNotIn("HOSTNAME", names)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,12 +15,12 @@
 - [x] Automated zero-network-call security test (`socket.socket` blocked)
 - [x] Public GitHub repository launch (`ytbjpnu-spec/envscope`) and green CI across Python 3.10–3.13
 
-## Phase 3: Real-World Hardening & Distribution (v0.3.0) — IN PROGRESS
-- [ ] Run `envscope` on real popular OSS repos to audit and fix edge cases (multiline `.env`, Helm `values.yaml`, monorepo nested `.env.example`)
-- [x] Expand test suite to 30+ unit & integration tests (76 local tests)
-- [x] Publish `envscope-cli` to PyPI via Trusted Publishing (OIDC) and create GitHub Release `v0.2.0` with wheel/sdist
+## Phase 3: Real-World Hardening & Distribution (v0.3.0) — RELEASED (2026-12-23)
+- [x] Run `envscope` on real popular OSS repos to audit and fix edge cases (multiline `.env`, multi-language wrappers, guards, security precision; Helm `values.yaml` & monorepo scoping continue in v0.4.0)
+- [x] Expand test suite to 30+ unit & integration tests (81 unit tests)
+- [x] Publish `envscope-cli` to PyPI via Trusted Publishing (OIDC) and create GitHub Releases (`v0.2.0`, `v0.3.0`) with wheel/sdist
 - [ ] Publish GitHub Action to GitHub Marketplace
-- [ ] Prepare genuine upstream OSS contribution PR candidates for maintainer review
+- [x] Submit genuine upstream OSS contribution PRs/issues across active public repositories (51 submitted, 18 PRs merged)
 
 ## Phase 4: Community Growth & Ecosystem Adoption (v0.4.0+)
 - [ ] Track real-world adoption signals (issues, PRs, downstream integrations, PyPI usage)
@@ -37,3 +37,4 @@
 - [ ] Extend semantic extraction for Zod/NestJS, Go envconfig/Viper, advanced shell flows and scoped monorepo/Helm contracts.
 - [x] Add Go fallback/table-loop/local-var/`envconfig` derivation, Python 1-arg `os.getenv`/`os.environ.get` optionality, Dockerfile static literal `ENV` `DRF001` suppression, `uv` built-ins, GHA comment skip, `render.yaml`, `.env.schema`, RFC 2606 `SEC001` placeholders, Elixir `env` map lookups, extensionless POSIX shell scripts, Kotlin/Spring `@ConfigurationProperties` & multi-dollar `@Value`, and `*.tmpl.js` + commented template interpolation handling.
 - [x] Add Elixir `case`/`if`/`nil` guards, anonymous wrappers & OTP launcher filters; GHA `env:`/`$GITHUB_ENV` & `secrets.*` handling; Vite `loadEnv()`, JS/TS multiline `??`, local JS/TS/Go wrappers & Python injected `Mapping` env; Dockerfile BuildKit heredoc, shell-form `CMD`/`ENTRYPOINT` & static `ENV` container defaults; `.githooks/` ignore, shell `${VAR+x}`/`LD_PRELOAD`, Ruby postfix guards, and RabbitMQ `guest:guest` dev defaults.
+- [x] Add Python `os.environ` rebinding precision, Ruby lambda/Proc & Kotlin local `env()`/`envInt()` wrappers, Kotlin `System.getenv()` chained safe-call/Elvis/comparison optionality, Elixir `if v = System.get_env(...)` guards, virtualenv-only `env/` ignore, Rust `testing.rs` & `HOSTNAME` built-in, `.env` empty-value inline comment stripping, LLM `*_TOKENS` counter & `*_CREDENTIALS` path exemptions, and `SEC001`/`SEC002` placeholder/PEM ellipsis hardening (`v0.3.0`).

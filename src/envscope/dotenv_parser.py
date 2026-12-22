@@ -14,10 +14,14 @@ COMMENTED_TEMPLATE_PATTERN = re.compile(r"^#\s*(?:(export)\s+)?([A-Z][A-Z0-9_]{1
 
 def _strip_inline_comment(raw_value: str) -> str:
     """Strip unquoted inline comments preceded by whitespace."""
-    for idx, ch in enumerate(raw_value):
-        if ch == "#" and idx > 0 and raw_value[idx - 1].isspace():
-            return raw_value[:idx].rstrip()
-    return raw_value.rstrip()
+    # Handle empty value followed by inline comment like `KEY= # comment` (ENV-118)
+    if raw_value[:1].isspace() and raw_value.lstrip().startswith("#"):
+        return ""
+    trimmed = raw_value.lstrip()
+    for idx, ch in enumerate(trimmed):
+        if ch == "#" and idx > 0 and trimmed[idx - 1].isspace():
+            return trimmed[:idx].rstrip()
+    return trimmed.rstrip()
 
 
 def _find_closing_quote(text: str, quote_char: str, start: int) -> int:
@@ -73,7 +77,7 @@ def parse_dotenv_text(
                         else:
                             c_val = _strip_inline_comment(c_raw)
                     else:
-                        c_val = _strip_inline_comment(c_raw)
+                        c_val = _strip_inline_comment(cm.group(3))
                     if c_key not in seen_keys and c_key not in seen_commented_keys and not re.search(r"\$\{[^}]+\}", c_val):
                         seen_commented_keys.add(c_key)
                         entries.append(
@@ -206,7 +210,7 @@ def parse_dotenv_text(
                     value = val_work[1:]
                     idx += 1
         else:
-            value = _strip_inline_comment(val_work)
+            value = _strip_inline_comment(val_raw)
             if " " in value or "\t" in value:
                 findings.append(
                     Finding(

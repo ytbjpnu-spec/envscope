@@ -17,7 +17,6 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
     ".svn",
     ".venv",
     "venv",
-    "env",
     "node_modules",
     "__pycache__",
     ".pytest_cache",
@@ -35,6 +34,7 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
 IGNORED_BUILTIN_VARS: Set[str] = {
     "PATH",
     "HOME",
+    "HOSTNAME",
     "USER",
     "SHELL",
     "PWD",
@@ -115,7 +115,7 @@ def is_test_path(rel_path: Path) -> bool:
         return True
     if name.endswith(("_test.py", "_test.go", "_test.rs", "_tests.rs", ".test.js", ".test.ts", ".test.jsx", ".test.tsx", ".test.mjs", ".test.cjs")):
         return True
-    if name in ("test_helpers.rs", "test_utils.rs"):
+    if name in ("test_helpers.rs", "test_utils.rs", "testing.rs"):
         return True
     if name.endswith((".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx", ".spec.mjs", ".spec.cjs")):
         return True
@@ -426,12 +426,24 @@ def scan_python_source(
                     ann_src = ast.unparse(arg_node.annotation) if hasattr(ast, "unparse") else ""
                     if any(tok in ann_src for tok in ("Mapping", "MutableMapping", "_Environ", "dict[str, str]", "Dict[str, str]")):
                         aliases.add(arg_node.arg)
-            # Local rebinding like `source = env or os.environ` or `env = os.environ if env is None else env` (ENV-090)
+            # Local rebinding like `source = env or os.environ` or `env = os.environ if env is None else env` (ENV-090, ENV-107)
+            def _is_env_rebinding(expr: ast.AST) -> bool:
+                if _is_os_environ_expr(expr):
+                    return True
+                if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+                    return any(_is_env_rebinding(v) for v in expr.values)
+                if isinstance(expr, ast.IfExp):
+                    return _is_env_rebinding(expr.body) or _is_env_rebinding(expr.orelse)
+                if isinstance(expr, ast.Call):
+                    if isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and _is_os_environ_expr(expr.func.value):
+                        return True
+                    if isinstance(expr.func, ast.Name) and expr.func.id == "dict" and len(expr.args) == 1 and _is_os_environ_expr(expr.args[0]):
+                        return True
+                return False
+
             for inner in ast.walk(fn):
                 if isinstance(inner, ast.Assign) and len(inner.targets) == 1 and isinstance(inner.targets[0], ast.Name):
-                    rhs = inner.value
-                    has_os_env = any(_is_os_environ_expr(sub) for sub in ast.walk(rhs))
-                    if has_os_env:
+                    if _is_env_rebinding(inner.value):
                         aliases.add(inner.targets[0].id)
             if aliases:
                 func_env_aliases[fn] = aliases
@@ -1792,7 +1804,17 @@ def scan_repository(
                         repo_py_env_helpers.setdefault(hname, hspec)
 
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in excluded)
+        def _is_virtualenv_env_dir(dirname: str) -> bool:
+            if dirname != "env":
+                return False
+            cand = Path(dirpath) / dirname
+            return (
+                (cand / "pyvenv.cfg").is_file()
+                or (cand / "bin" / "activate").is_file()
+                or (cand / "Scripts" / "activate").is_file()
+            )
+
+        dirnames[:] = sorted(d for d in dirnames if d not in excluded and not _is_virtualenv_env_dir(d))
         for filename in sorted(filenames):
             file_path = Path(dirpath) / filename
             suffix = file_path.suffix.lower()

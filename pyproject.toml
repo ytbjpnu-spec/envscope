@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "envscope-cli"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-dependency cross-language environment variable contract, code-to-config drift auditor, and typed stub generator."
 readme = "README.md"
 license = {text = "MIT"}

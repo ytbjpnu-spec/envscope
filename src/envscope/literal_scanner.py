@@ -233,6 +233,7 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
         return values[i] if i < n else ""
 
     ruby_consts: dict[str, str] = {}
+    ruby_lambda_wrappers: dict[str, tuple[int, bool]] = {}
     if lang == "ruby":
         for idx in range(n - 2):
             if (tokens[idx].lastgroup == "word"
@@ -240,6 +241,83 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                     and values[idx + 1] == "="
                     and is_literal(idx + 2)):
                 ruby_consts[values[idx]] = values[idx + 2][1:-1]
+            # Ruby local lambda/Proc env wrapper: `env_or = ->(key, fallback = nil) { ENV[key] ... }` (ENV-111)
+            elif (tokens[idx].lastgroup == "word"
+                    and values[idx + 1] == "="
+                    and (values[idx + 2] == "->"
+                         or values[idx + 2] == "lambda"
+                         or (values[idx + 2] == "Proc" and at(idx + 3) == "." and at(idx + 4) == "new"))):
+                wname = values[idx]
+                params: List[str] = []
+                body_start = -1
+                if values[idx + 2] == "->":
+                    cur_p = idx + 3
+                    if at(cur_p) == "(":
+                        p_end = -1
+                        pdepth = 1
+                        cur_p += 1
+                        while cur_p < n and pdepth > 0:
+                            if values[cur_p] == "(":
+                                pdepth += 1
+                            elif values[cur_p] == ")":
+                                pdepth -= 1
+                                if pdepth == 0:
+                                    p_end = cur_p
+                                    break
+                            elif pdepth == 1 and tokens[cur_p].lastgroup == "word":
+                                if cur_p == idx + 4 or values[cur_p - 1] == ",":
+                                    params.append(values[cur_p])
+                            cur_p += 1
+                        if p_end != -1 and at(p_end + 1) in ("{", "do"):
+                            body_start = p_end + 2
+                else:
+                    # lambda { |key, fallback = nil| ... } or Proc.new { |key, ...| ... }
+                    brace_i = idx + 3 if values[idx + 2] == "lambda" else idx + 5
+                    if at(brace_i) in ("{", "do") and at(brace_i + 1) == "|":
+                        bar_end = -1
+                        cur_p = brace_i + 2
+                        while cur_p < min(n, brace_i + 30):
+                            if values[cur_p] == "|":
+                                bar_end = cur_p
+                                break
+                            if tokens[cur_p].lastgroup == "word" and (cur_p == brace_i + 2 or values[cur_p - 1] == ","):
+                                params.append(values[cur_p])
+                            cur_p += 1
+                        if bar_end != -1:
+                            body_start = bar_end + 1
+                if body_start != -1 and params:
+                    open_tok = values[body_start - 1] if values[body_start - 1] in ("{", "do") else values[body_start - 2]
+                    is_brace = (open_tok == "{") or (values[idx + 2] != "->" and at(idx + 3 if values[idx + 2] == "lambda" else idx + 5) == "{")
+                    depth = 1
+                    b_end = body_start
+                    while b_end < n and depth > 0:
+                        tv = values[b_end]
+                        if is_brace:
+                            if tv == "{":
+                                depth += 1
+                            elif tv == "}":
+                                depth -= 1
+                        else:
+                            if tv in ("do", "if", "unless", "case", "begin", "def"):
+                                depth += 1
+                            elif tv == "end":
+                                depth -= 1
+                        b_end += 1
+                    body_slice = values[body_start:min(n, b_end)]
+                    for b_i in range(len(body_slice) - 3):
+                        if body_slice[b_i] == "ENV":
+                            p_name = None
+                            if body_slice[b_i + 1] == "[" and body_slice[b_i + 2] in params:
+                                p_name = body_slice[b_i + 2]
+                            elif body_slice[b_i + 1] == "." and body_slice[b_i + 2] == "fetch":
+                                fk = b_i + 4 if (b_i + 3 < len(body_slice) and body_slice[b_i + 3] == "(") else b_i + 3
+                                if fk < len(body_slice) and body_slice[fk] in params:
+                                    p_name = body_slice[fk]
+                            if p_name is not None:
+                                raises = any(t in ("raise", "fail") for t in body_slice)
+                                body_has_def = (not raises) and (len(params) >= 2 or "||" in body_slice)
+                                ruby_lambda_wrappers[wname] = (params.index(p_name), body_has_def)
+                                break
 
     def resolve_ruby_key(i: int) -> str | None:
         if is_literal(i):
@@ -250,7 +328,9 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
 
     jvm_consts: dict[str, str] = {}
     jvm_string_env_exts: set[str] = set()
+    jvm_env_wrappers: dict[str, tuple[int, bool]] = {}
     if lang == "jvm":
+        jvm_fun_candidates: List[Tuple[str, List[str], List[str], bool]] = []
         for idx in range(n - 3):
             # Kotlin: const val NAME [: String] = "KEY" (ENV-071)
             if values[idx] == "const" and at(idx + 1) == "val" and tokens[idx + 2].lastgroup == "word":
@@ -273,6 +353,87 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                     if window[w_i:w_i + 6] == ["System", ".", "getenv", "(", "this", ")"]:
                         jvm_string_env_exts.add(ext_name)
                         break
+            # Kotlin file-local env wrapper function: `[private|internal] fun env(name: String, default: ...) ...` (ENV-112)
+            elif values[idx] == "fun" and tokens[idx + 1].lastgroup == "word" and at(idx + 2) == "(":
+                fname = values[idx + 1]
+                # Parse top-level parameter names and detect default parameter values
+                p_idx = idx + 3
+                pdepth = 1
+                params_kt: List[str] = []
+                param_has_default = False
+                at_param_start = True
+                while p_idx < n and pdepth > 0:
+                    tv = values[p_idx]
+                    if tv in ("(", "[", "<"):
+                        pdepth += 1
+                    elif tv in (")", "]", ">"):
+                        pdepth -= 1
+                        if pdepth == 0:
+                            break
+                    elif pdepth == 1:
+                        if tv == ",":
+                            at_param_start = True
+                        elif tv == "=":
+                            param_has_default = True
+                        elif at_param_start and tokens[p_idx].lastgroup == "word" and tv not in ("vararg", "noinline", "crossinline"):
+                            params_kt.append(tv)
+                            at_param_start = False
+                    p_idx += 1
+                if params_kt and p_idx < n:
+                    # Locate body start (`{` or `=`)
+                    b_start = p_idx + 1
+                    while b_start < min(n, p_idx + 12) and values[b_start] not in ("{", "="):
+                        b_start += 1
+                    if b_start < min(n, p_idx + 12):
+                        if values[b_start] == "{":
+                            bdepth = 1
+                            b_end = b_start + 1
+                            while b_end < n and bdepth > 0:
+                                if values[b_end] == "{":
+                                    bdepth += 1
+                                elif values[b_end] == "}":
+                                    bdepth -= 1
+                                b_end += 1
+                            body_slice = values[b_start + 1:b_end]
+                        else:
+                            # Expression body `= ...`: scan until next declaration or 50 tokens
+                            b_end = b_start + 1
+                            while b_end < min(n, b_start + 50):
+                                if values[b_end] in ("fun", "class", "object", "interface") or (values[b_end] in ("private", "internal", "public") and at(b_end + 1) in ("fun", "val", "var", "class")):
+                                    break
+                                b_end += 1
+                            body_slice = values[b_start + 1:b_end]
+                        jvm_fun_candidates.append((fname, params_kt, body_slice, param_has_default))
+
+        # Two passes so wrapper-of-wrapper (e.g. envInt -> env -> System.getenv) is also resolved (ENV-112)
+        for _ in range(2):
+            for fname, params_kt, body_slice, param_has_default in jvm_fun_candidates:
+                if fname in jvm_env_wrappers:
+                    continue
+                raises = any(t == "throw" or (t == "error" and idx_b + 1 < len(body_slice) and body_slice[idx_b + 1] == "(") for idx_b, t in enumerate(body_slice))
+                body_has_fallback = (not raises) and (param_has_default or len(params_kt) >= 2 or "?:" in body_slice or "orEmpty" in body_slice)
+                matched_param: int | None = None
+                for b_i in range(len(body_slice) - 4):
+                    if (
+                        body_slice[b_i] == "System"
+                        and body_slice[b_i + 1] == "."
+                        and body_slice[b_i + 2] == "getenv"
+                        and body_slice[b_i + 3] == "("
+                        and body_slice[b_i + 4] in params_kt
+                    ):
+                        matched_param = params_kt.index(body_slice[b_i + 4])
+                        break
+                    if (
+                        body_slice[b_i] in jvm_env_wrappers
+                        and body_slice[b_i + 1] == "("
+                        and body_slice[b_i + 2] in params_kt
+                    ):
+                        _, inner_def = jvm_env_wrappers[body_slice[b_i]]
+                        matched_param = params_kt.index(body_slice[b_i + 2])
+                        body_has_fallback = body_has_fallback or inner_def
+                        break
+                if matched_param is not None:
+                    jvm_env_wrappers[fname] = (matched_param, body_has_fallback)
 
     def resolve_jvm_key(i: int) -> str | None:
         if is_literal(i):
@@ -422,6 +583,52 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                     lang, has_default=has_default,
                 ))
                 continue
+        elif lang == "ruby" and ruby_lambda_wrappers and token in ruby_lambda_wrappers and (i == 0 or values[i - 1] not in (".", "::", "def")):
+            # Ruby local lambda/Proc wrapper call: `env_or.call("VAR", default)`, `env_or.("VAR", default)`, `env_or["VAR"]` (ENV-111)
+            open_idx = -1
+            close_ch = ")"
+            if at(i + 1) == "." and at(i + 2) == "call" and at(i + 3) == "(":
+                open_idx = i + 3
+            elif at(i + 1) == "." and at(i + 2) == "(":
+                open_idx = i + 2
+            elif at(i + 1) == "[":
+                open_idx = i + 1
+                close_ch = "]"
+            if open_idx != -1:
+                p_idx, w_has_def = ruby_lambda_wrappers[token]
+                if close_ch == ")":
+                    close_idx = find_closing_paren(open_idx)
+                else:
+                    depth = 0
+                    close_idx = -1
+                    for j in range(open_idx, n):
+                        if values[j] == "[":
+                            depth += 1
+                        elif values[j] == "]":
+                            depth -= 1
+                            if depth == 0:
+                                close_idx = j
+                                break
+                if close_idx != -1:
+                    arg_starts: List[int] = [open_idx + 1] if open_idx + 1 < close_idx else []
+                    depth = 0
+                    for j in range(open_idx + 1, close_idx):
+                        v = values[j]
+                        if v in ("(", "[", "{"):
+                            depth += 1
+                        elif v in (")", "]", "}"):
+                            depth -= 1
+                        elif depth == 0 and v == ",":
+                            arg_starts.append(j + 1)
+                    if p_idx < len(arg_starts):
+                        rkey = resolve_ruby_key(arg_starts[p_idx])
+                        if rkey is not None:
+                            refs.append(EnvReference(
+                                rkey, path,
+                                bisect_right(line_starts, tokens[i].start() - 1) + line_offset,
+                                "ruby", has_default=(w_has_def or len(arg_starts) > p_idx + 1),
+                            ))
+                            continue
         elif lang == "php" and token in ("env", "getenv") and (i == 0 or values[i-1] not in ("->", "::", "function", "$", ".")):
             if at(i+1) == "(" and is_literal(i+2) and at(i+3) in (",", ")"):
                 k = i+2
@@ -506,6 +713,30 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
             if at(i+1) == "[" and is_literal(i+2) and at(i+3) == "]":
                 k = i+2
                 has_default = at(i+4) in ("??", "?:")
+        elif lang == "jvm" and jvm_env_wrappers and token in jvm_env_wrappers and at(i+1) == "(" and (i == 0 or values[i-1] not in ("fun", ".", "::")):
+            # Kotlin file-local env wrapper call: `env("KEY", "default")`, `envInt("PORT", 8080)` (ENV-112)
+            p_idx, w_has_def = jvm_env_wrappers[token]
+            close_idx = find_closing_paren(i + 1)
+            if close_idx != -1:
+                arg_starts: List[int] = [i + 2] if i + 2 < close_idx else []
+                depth = 0
+                for j in range(i + 2, close_idx):
+                    v = values[j]
+                    if v in ("(", "[", "{"):
+                        depth += 1
+                    elif v in (")", "]", "}"):
+                        depth -= 1
+                    elif depth == 0 and v == ",":
+                        arg_starts.append(j + 1)
+                if p_idx < len(arg_starts):
+                    rkey = resolve_jvm_key(arg_starts[p_idx])
+                    if rkey is not None:
+                        refs.append(EnvReference(
+                            rkey, path,
+                            bisect_right(line_starts, tokens[i].start() - 1) + line_offset,
+                            "jvm", has_default=(w_has_def or len(arg_starts) > p_idx + 1),
+                        ))
+                        continue
         elif lang == "jvm" and jvm_string_env_exts and at(i+1) == "." and at(i+2) in jvm_string_env_exts and at(i+3) == "(":
             resolved_jvm = resolve_jvm_key(i)
             if resolved_jvm is not None:
@@ -532,9 +763,11 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                         if close_p != -1 and at(close_p + 1) == "||":
                             # System.get_env("KEY") || raise ... is required, not defaulted (ENV-039).
                             has_default = at(close_p + 2) not in ("raise", "throw", "exit")
-                        # Conditional / nil guard: `if System.get_env("VAR") do`, `System.get_env("VAR") == nil`, `is_nil(System.get_env("VAR"))` (ENV-102)
+                        # Conditional / nil guard: `if System.get_env("VAR") do`, `if v = System.get_env("VAR") do`, `System.get_env("VAR") == nil`, `is_nil(System.get_env("VAR"))` (ENV-102, ENV-116)
                         if not has_default:
                             if i > 0 and values[i - 1] in ("if", "unless", "!", "not"):
+                                has_default = True
+                            elif i >= 3 and values[i - 1] == "=" and values[i - 3] in ("if", "unless"):
                                 has_default = True
                             elif i >= 2 and values[i - 1] == "(" and values[i - 2] in ("is_nil", "if", "unless"):
                                 has_default = True
@@ -582,7 +815,46 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                                         break
                                     c_j += 1
                 else:
-                    has_default = at(i+5) == ")" and at(i+6) in ("||", "?:")
+                    # Kotlin/Java System.getenv("KEY") chained safe-call + Elvis (`?: default`), `.orEmpty()`, `?.let`, `== true`, `!= null`, `in setOf(...)` (ENV-113)
+                    has_default = False
+                    if at(i + 5) == ")":
+                        scan_j = i + 6
+                        depth = 0
+                        cur_line = bisect_right(line_starts, tokens[i + 5].start() - 1)
+                        while scan_j < min(n, i + 40):
+                            tv = values[scan_j]
+                            tok_line = bisect_right(line_starts, tokens[scan_j].start() - 1)
+                            if depth == 0 and tok_line > cur_line:
+                                # Allow multiline method/Elvis chains starting with `.`, `?`, `?:`, `||`, `==`, `!=`, `in`
+                                if tv not in (".", "?", "?:", "||", "==", "!=", "in"):
+                                    break
+                                cur_line = tok_line
+                            if tv in ("(", "[", "{"):
+                                depth += 1
+                            elif tv in (")", "]", "}"):
+                                if depth == 0:
+                                    break
+                                depth -= 1
+                            elif depth == 0:
+                                if tv in (";", ","):
+                                    break
+                                if tv == "?:":
+                                    if at(scan_j + 1) not in ("throw", "error"):
+                                        has_default = True
+                                    break
+                                if tv == "||":
+                                    has_default = True
+                                    break
+                                if tv == "." and at(scan_j + 1) in ("orEmpty", "isNullOrBlank", "isNullOrEmpty"):
+                                    has_default = True
+                                    break
+                                if tv == "?" and at(scan_j + 1) == "." and at(scan_j + 2) in ("let", "takeIf", "isNotBlank", "isNotEmpty"):
+                                    has_default = True
+                                    break
+                                if (tv == "=" and at(scan_j + 1) == "=") or (tv == "!" and at(scan_j + 1) == "=") or tv == "in":
+                                    has_default = True
+                                    break
+                            scan_j += 1
                 refs.append(EnvReference(
                     resolved_key, path,
                     bisect_right(line_starts, tokens[i].start()-1) + line_offset,
