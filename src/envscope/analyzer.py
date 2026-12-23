@@ -11,7 +11,19 @@ from envscope.dotenv_parser import parse_dotenv_file
 from envscope.models import AuditReport, ContractRule, EnvEntry, Finding
 from envscope.security import audit_template_secrets
 
-DEFAULT_TEMPLATE_CANDIDATES = (".env.example", ".env.template", ".env.sample", ".sample.env", ".example.env", ".template.env", ".envrc.example", ".env.schema")
+DEFAULT_TEMPLATE_CANDIDATES = (
+    ".env.example",
+    ".env-example",
+    ".env.template",
+    ".env.sample",
+    ".env.default",
+    ".env.prod.default",
+    ".sample.env",
+    ".example.env",
+    ".template.env",
+    ".envrc.example",
+    ".env.schema",
+)
 DEFAULT_CONTRACT_NAME = "envscope.toml"
 
 
@@ -20,8 +32,8 @@ def _find_first_existing(root: Path, candidates: tuple[str, ...]) -> Optional[Pa
         p = root / name
         if p.is_file():
             return p
-    # Fallback for named template files such as stack.env.example / shared.env.example (ENV-065)
-    for pattern in ("*.env.example", "*.env.template", "*.env.sample"):
+    # Fallback for named template files such as stack.env.example / shared.env.example (ENV-065, ENV-115)
+    for pattern in ("*.env.example", "*.env.template", "*.env.sample", "*.env.default"):
         matches = sorted(p for p in root.glob(pattern) if p.is_file())
         if matches:
             return matches[0]

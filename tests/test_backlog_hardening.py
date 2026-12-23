@@ -1297,6 +1297,91 @@ class TestBacklogHardening(unittest.TestCase):
             self.assertNotIn("TEST_ONLY_RS", names)
             self.assertNotIn("HOSTNAME", names)
 
+    def test_vite_define_and_ts_guards_and_public_bundles(self) -> None:
+        """ENV-103, ENV-110, ENV-122: Skip Vite define keys & public/js bundles; classify TS equality/ternary/as-undefined guards optional."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "vite.config.ts").write_text(
+                "export default { define: { 'import.meta.env.VITE_BUILD_TIME': JSON.stringify('now') } };\n",
+                encoding="utf-8",
+            )
+            (root / "app.ts").write_text(
+                "const enabled = import.meta.env.VITE_FLAG === 'true';\n"
+                "const api = import.meta.env.VITE_API_URL as string | undefined;\n"
+                "const mode = import.meta.env.VITE_MODE ? 'a' : 'b';\n"
+                "const req = import.meta.env.VITE_REQUIRED;\n",
+                encoding="utf-8",
+            )
+            pub_js = root / "public" / "js"
+            pub_js.mkdir(parents=True)
+            (pub_js / "filament.js").write_text("var x = process.env.BUNDLED_NOISE;\n", encoding="utf-8")
+            (root / "vendor.min.js").write_text("var y = process.env.MINIFIED_NOISE;\n", encoding="utf-8")
+
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertNotIn("VITE_BUILD_TIME", by_name)
+            self.assertNotIn("BUNDLED_NOISE", by_name)
+            self.assertNotIn("MINIFIED_NOISE", by_name)
+            for opt in ("VITE_FLAG", "VITE_API_URL", "VITE_MODE"):
+                self.assertIn(opt, by_name)
+                self.assertTrue(by_name[opt].has_default, f"{opt} should be optional")
+            self.assertIn("VITE_REQUIRED", by_name)
+            self.assertFalse(by_name["VITE_REQUIRED"].has_default)
+
+    def test_shell_local_cmdsub_and_case_defaults(self) -> None:
+        """ENV-108 & ENV-109: Suppress top-level local shell vars (SCRIPT_DIR=$(...)) and inherit case-header defaults."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "run.sh").write_text(
+                "#!/bin/sh\n"
+                "if [ -z \"$1\" ]; then echo ok; fi\n"
+                "SCRIPT_DIR=$(cd \"$(dirname \"$0\")\" && pwd)\n"
+                "echo \"${SCRIPT_DIR}\"\n"
+                "case \"${APP_MODE:-prod}\" in\n"
+                "  dev) echo \"${APP_MODE}\" ;;\n"
+                "esac\n"
+                "echo \"${REQUIRED_EXT}\"\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            self.assertNotIn("SCRIPT_DIR", {r.name for r in refs})
+            app_mode_refs = [r for r in refs if r.name == "APP_MODE"]
+            self.assertTrue(app_mode_refs and all(r.has_default for r in app_mode_refs))
+            req_refs = [r for r in refs if r.name == "REQUIRED_EXT"]
+            self.assertTrue(req_refs and not req_refs[0].has_default)
+
+    def test_template_discovery_env_hyphen_and_default_and_builtins_and_jvm_php(self) -> None:
+        """ENV-115, ENV-134, ENV-135, ENV-136, ENV-137: .env-example/.env.default discovery, OS/Compose builtins, Spring @Value camelCase, PHP CGI $_SERVER."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env-example").write_text("DIRIGENT_GIT_AUTHTOKEN=\nAPP_CUSTOM=1\n", encoding="utf-8")
+            (root / "GitService.java").write_text(
+                'class GitService { @Value("${dirigent.git.authToken}") String token; }\n',
+                encoding="utf-8",
+            )
+            (root / "index.php").write_text(
+                "<?php\n"
+                "$m = $_SERVER['REQUEST_METHOD'];\n"
+                "$u = $_SERVER['REQUEST_URI'];\n"
+                "$h = $_SERVER['HTTP_HOST'];\n"
+                "$c = $_SERVER['APP_CUSTOM'];\n",
+                encoding="utf-8",
+            )
+            (root / "build.sh").write_text(
+                "#!/bin/sh\n"
+                "echo \"${SOURCE_DATE_EPOCH}\" \"${XDG_CACHE_HOME}\" \"${USERPROFILE}\" \"${COMPOSE_PROFILES}\"\n",
+                encoding="utf-8",
+            )
+            report = run_audit(root)
+            self.assertEqual(report.findings, [])
+
+        with tempfile.TemporaryDirectory() as td2:
+            root2 = Path(td2)
+            (root2 / ".env.default").write_text("MY_SETTING=hello\n", encoding="utf-8")
+            (root2 / "app.py").write_text('import os\nx = os.environ["MY_SETTING"]\n', encoding="utf-8")
+            report2 = run_audit(root2)
+            self.assertEqual(report2.findings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

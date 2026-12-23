@@ -95,6 +95,9 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "LD_PRELOAD", "LD_LIBRARY_PATH",
     # Elixir/OTP release launcher built-ins (ENV-102)
     "RELEASE_NAME", "RELEASE_ROOT", "RELEASE_VSN", "RELEASE_TMP",
+    # Standard OS/XDG/build/Docker Compose built-ins (ENV-135)
+    "SOURCE_DATE_EPOCH", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "USERPROFILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME",
 }
 
 TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e", "testchild", "testutil", "testutils", "testhelpers", "proxytest"}
@@ -686,12 +689,18 @@ def scan_python_source(
 def _scan_js_ts(text: str, file_path: str, source_kind: str, include_builtins: bool = False) -> List[EnvReference]:
     refs: List[EnvReference] = []
     vite_builtins = {"DEV", "PROD", "MODE", "BASE_URL", "SSR"}
-    fallback = re.compile(r"""^\s*(?:\?\?|\|\|)\s*(?:["'][^"'\n]*["']|(?:true|false)\b|[-+]?\d+(?:\.\d+)?\b)""")
+    fallback = re.compile(
+        r"""^\s*(?:as\s+[A-Za-z0-9_$<>\[\]|&\s]+)?(?:\?\?|\|\||===|!==|==|!=|\?(?![?.]))"""
+    )
+    vite_define_key_tail = re.compile(r"""^['"]\s*:""")
     lines = text.splitlines()
 
     def _has_fallback_after(idx: int, col_end: int) -> bool:
         tail = lines[idx][col_end:]
         if fallback.match(tail):
+            return True
+        # TS type assertion to nullable/undefined union, e.g. `import.meta.env.VITE_FOO as string | undefined` (ENV-122)
+        if re.match(r"""^\s*as\s+[^;,\n]*\b(?:undefined|null)\b""", tail):
             return True
         # Multiline nullish/OR default on next non-empty line (ENV-091)
         if tail.strip() == "" or tail.strip().startswith("//"):
@@ -709,6 +718,14 @@ def _scan_js_ts(text: str, file_path: str, source_kind: str, include_builtins: b
         for pat in JS_PATTERNS:
             for m in pat.finditer(line):
                 name = m.group(1)
+                # Skip Vite `define: { 'import.meta.env.VITE_FOO': ... }` compile-time string key literals (ENV-103)
+                if (
+                    m.group(0).startswith("import.meta.env.")
+                    and m.start() > 0
+                    and line[m.start() - 1] in ("'", '"')
+                    and vite_define_key_tail.match(line[m.end():])
+                ):
+                    continue
                 if not include_builtins and m.group(0).startswith("import.meta.env.") and name in vite_builtins:
                     continue
                 refs.append(EnvReference(name, file_path, line_no, source_kind,
@@ -1409,38 +1426,71 @@ def _scan_regex_lines(
 
 
 def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
-    """Recognize brace expansions; suppress only previously assigned local names."""
+    """Recognize brace expansions; suppress previously assigned top-level local names and track case defaults."""
     refs: List[EnvReference] = []
     locals_seen: Set[str] = set()
-    assignment = re.compile(r"^([A-Z][A-Z0-9_]{1,})=(?![=])")
-    # Only suppress an unambiguously assigned top-level prefix. Once control
-    # flow appears, be conservative rather than treating conditional writes
-    # as definitely executed.
-    prefix = True
-    import shlex
+    case_defaulted_stack: List[Set[str]] = []
+    control_depth = 0
+    assignment = re.compile(r"^(?:readonly\s+)?([A-Z][A-Z0-9_]{1,})=(?![=])(.*)")
+    case_header = re.compile(r"^\s*case\b(.+?)\bin\b")
     for line_no, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith("#"):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
             continue
+        if re.match(r"^\s*(?:fi|done|esac)\b", line):
+            control_depth = max(0, control_depth - 1)
+            if re.match(r"^\s*esac\b", line) and case_defaulted_stack:
+                case_defaulted_stack.pop()
+            continue
+        cm = case_header.match(line)
+        if cm:
+            hdr_defaults: Set[str] = set()
+            for hm in SHELL_VAR_PATTERN.finditer(cm.group(1)):
+                hname = hm.group(1)
+                if hm.group(0)[2 + len(hname):].startswith((":-", "-", ":=", "=", ":+", "+")):
+                    hdr_defaults.add(hname)
+            case_defaulted_stack.append(hdr_defaults)
+
+        active_case_defaults = {v for s in case_defaulted_stack for v in s}
         # Evaluate RHS before recording a simple assignment (self-reference is
         # an external input, e.g. SOURCE=${SOURCE:-/tmp}).
         for m in SHELL_VAR_PATTERN.finditer(line):
             name = m.group(1)
             if name in locals_seen:
                 continue
-            has_default = m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "=", ":+", "+"))
+            has_default = (
+                m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "=", ":+", "+"))
+                or name in active_case_defaults
+            )
             refs.append(EnvReference(name, file_path, line_no, "shell", has_default=has_default))
-        if re.match(r"^\s*(?:if|for|while|until|case|function|unset)\b|^\s*\w+\s*\(\s*\)", line):
-            prefix = False
-            if re.match(r"^\s*unset\b", line):
-                locals_seen.clear()
+
+        if re.match(r"^\s*unset\b", line):
+            locals_seen.clear()
+            continue
+
+        opens_block = bool(re.match(r"^\s*(?:if|for|while|until|case)\b", line))
+        closes_inline = bool(re.search(r"(?:^|[;\s])(?:fi|done|esac)\b", line))
+        if opens_block and not closes_inline:
+            control_depth += 1
+            continue
+        if re.match(r"^\s*(?:function\b|\w+\s*\(\s*\))", line) and "{" in line and "}" not in line:
+            control_depth += 1
+            continue
+        if stripped == "}":
+            control_depth = max(0, control_depth - 1)
+            continue
+
+        # Record top-level local assignments like SCRIPT_DIR=$(...) or SOURCE=${SOURCE:-/tmp} (ENV-108)
         m = assignment.match(line)
-        if m and prefix and not line.rstrip().endswith("\\"):
-            try:
-                parts = shlex.split(line, comments=True)
-                if len(parts) == 1:
-                    locals_seen.add(m.group(1))
-            except ValueError:
-                pass
+        if m and control_depth == 0 and not line.rstrip().endswith("\\"):
+            lhs = m.group(1)
+            rhs = m.group(2)
+            is_env_prefix_cmd = bool(
+                re.match(r"""^(?:[^\s"'`$]+|'[^']*'|"[^"]*")\s+[A-Za-z_./]""", rhs)
+                and not rhs.lstrip().startswith("$(")
+            )
+            if not is_env_prefix_cmd:
+                locals_seen.add(lhs)
     return refs
 
 
@@ -1821,6 +1871,16 @@ def scan_repository(
             name_lower = filename.lower()
             relative = file_path.relative_to(root)
             if exclude_ci and relative.parts[:2] in ((".github", "workflows"), (".github", "scripts")):
+                continue
+            # Skip minified JS and compiled public asset bundles (ENV-110)
+            if name_lower.endswith((".min.js", ".min.mjs", ".min.cjs")):
+                continue
+            if (
+                suffix in (".js", ".mjs", ".cjs")
+                and len(relative.parts) >= 2
+                and relative.parts[0].lower() == "public"
+                and relative.parts[1].lower() in ("js", "build", "vendor")
+            ):
                 continue
             # Do not follow a source symlink outside the repository.
             if file_path.is_symlink():

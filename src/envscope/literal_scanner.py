@@ -711,6 +711,20 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                     has_default = comma_count >= 2
         elif lang == "php" and token in ("_ENV", "_SERVER") and i and values[i-1] == "$":
             if at(i+1) == "[" and is_literal(i+2) and at(i+3) == "]":
+                php_key = values[i+2][1:-1]
+                # Skip standard PHP CGI/SAPI $_SERVER request/server metadata keys (ENV-137)
+                if token == "_SERVER" and (
+                    php_key.startswith("HTTP_")
+                    or php_key in {
+                        "REQUEST_METHOD", "REQUEST_URI", "REQUEST_SCHEME", "REQUEST_TIME", "REQUEST_TIME_FLOAT",
+                        "SCRIPT_FILENAME", "SCRIPT_NAME", "PHP_SELF", "DOCUMENT_ROOT", "QUERY_STRING",
+                        "SERVER_NAME", "SERVER_PORT", "SERVER_ADDR", "SERVER_PROTOCOL", "SERVER_SOFTWARE",
+                        "REMOTE_ADDR", "REMOTE_PORT", "REMOTE_HOST", "HTTPS", "CONTENT_TYPE", "CONTENT_LENGTH",
+                        "GATEWAY_INTERFACE", "PATH_INFO", "PATH_TRANSLATED", "ORIG_PATH_INFO", "REDIRECT_STATUS",
+                        "ARGV", "ARGC",
+                    }
+                ):
+                    continue
                 k = i+2
                 has_default = at(i+4) in ("??", "?:")
         elif lang == "jvm" and jvm_env_wrappers and token in jvm_env_wrappers and at(i+1) == "(" and (i == 0 or values[i-1] not in ("fun", ".", "::")):
@@ -910,7 +924,10 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                                 if re.fullmatch(r"[A-Z][A-Z0-9_]*", raw_key):
                                     norm_key = raw_key
                                 elif "." in raw_key or "-" in raw_key:
-                                    norm_key = _normalize_microprofile_key(raw_key)
+                                    # Spring @Value resolves via SystemEnvironmentPropertySource (dots/hyphens -> '_', no camelCase split) (ENV-136)
+                                    norm_key = _PROP_NORM.sub("_", raw_key.strip()).strip("_").upper()
+                                    if not (norm_key and _KEY.fullmatch(norm_key)):
+                                        norm_key = ""
                                 else:
                                     continue
                                 if norm_key:

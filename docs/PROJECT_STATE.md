@@ -1,13 +1,13 @@
 # PROJECT_STATE.md
 
-- **Last Updated**: 2026-12-23
+- **Last Updated**: 2026-12-24
 - **Project Name**: `envscope`
-- **Current Version**: `0.3.0`
+- **Current Version**: `0.3.1`
 - **License**: MIT
 - **Language / Runtime**: Python 3.9+ (Zero runtime dependencies, stdlib only)
 - **GitHub Repository**: https://github.com/ytbjpnu-spec/envscope (Public, live)
 - **GitHub Actions CI**: Passing (Python 3.10, 3.11, 3.12, 3.13)
-- **PyPI Package**: Live on PyPI (`envscope-cli==0.3.0`, https://pypi.org/project/envscope-cli/)
+- **PyPI Package**: Live on PyPI (`envscope-cli==0.3.1`, https://pypi.org/project/envscope-cli/)
 
 ## Summary
 `envscope` is a zero-dependency cross-language environment variable contract, code-to-config drift auditor, safe `.env` differ, and typed stub generator.
