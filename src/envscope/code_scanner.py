@@ -29,6 +29,9 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
     ".nuxt",
     "coverage",
     ".tox",
+    ".agents",
+    ".claude",
+    "vendor",
 }
 
 IGNORED_BUILTIN_VARS: Set[str] = {
@@ -98,6 +101,8 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     # Standard OS/XDG/build/Docker Compose built-ins (ENV-135)
     "SOURCE_DATE_EPOCH", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
     "USERPROFILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME",
+    # JVM/Android toolchain built-ins (ENV-114)
+    "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT",
 }
 
 TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e", "testchild", "testutil", "testutils", "testhelpers", "proxytest"}
@@ -1578,17 +1583,75 @@ def _is_compose_filename(name_lower: str) -> bool:
     )
 
 
+def _extract_compose_interpolations(line: str) -> List[Tuple[str, bool]]:
+    """Extract all ${VAR...} references from a Compose YAML line, including nested ${OUTER:-...${INNER:-x}} (ENV-141)."""
+    results: List[Tuple[str, bool]] = []
+    n = len(line)
+    i = 0
+    while i < n - 2:
+        if line[i] == "$" and line[i + 1] == "{":
+            if i > 0 and line[i - 1] == "$":
+                i += 1
+                continue
+            m = re.match(r"([A-Z][A-Z0-9_]+)(:-|-(?!\})|:\?|\?|:?\+|\})", line[i + 2:])
+            if m:
+                key = m.group(1)
+                op = m.group(2)
+                has_default = op in (":-", "-")
+                results.append((key, has_default))
+                # Advance past `${KEY` so nested `${INNER:-...}` inside the default value is also scanned
+                i += 2 + len(key)
+                continue
+        i += 1
+    return results
+
+
 def _scan_compose_yaml(text: str, rel_path: str) -> List[EnvReference]:
     refs: List[EnvReference] = []
+    in_env_block = False
+    env_indent = -1
+
     for line_no, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith("#"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        for match in COMPOSE_VAR_PATTERN.finditer(line):
-            if match.start() and line[match.start()-1] == "$":
-                continue
-            key = match.group(1)
-            default = match.group(0)[2+len(key):].startswith((":-", "-"))
+
+        indent = len(line) - len(line.lstrip())
+        if in_env_block and indent <= env_indent:
+            in_env_block = False
+
+        if re.match(r"^environment\s*:\s*(?:#.*)?$", stripped):
+            in_env_block = True
+            env_indent = indent
+            continue
+
+        interpolations = _extract_compose_interpolations(line)
+        rhs_vars = {k for k, _ in interpolations}
+        for key, default in interpolations:
             refs.append(EnvReference(key, rel_path, line_no, "docker", has_default=default))
+
+        # Track container-injected Compose environment keys synthesized/remapped from literals or other host vars (ENV-115, ENV-139)
+        if in_env_block:
+            lhs_key: str | None = None
+            m_map = re.match(r"^([A-Z][A-Z0-9_]{1,})\s*:\s*(.+)$", stripped)
+            if m_map:
+                lhs_key = m_map.group(1)
+            else:
+                m_list = re.match(r"^-\s+['\"]?([A-Z][A-Z0-9_]{1,})=(.+)$", stripped)
+                if m_list:
+                    lhs_key = m_list.group(1)
+            if lhs_key and rhs_vars and lhs_key not in rhs_vars:
+                refs.append(
+                    EnvReference(
+                        lhs_key,
+                        rel_path,
+                        line_no,
+                        "docker_env_inject",
+                        has_default=True,
+                        is_static_declaration=True,
+                    )
+                )
+
     return refs
 
 
@@ -1872,8 +1935,8 @@ def scan_repository(
             relative = file_path.relative_to(root)
             if exclude_ci and relative.parts[:2] in ((".github", "workflows"), (".github", "scripts")):
                 continue
-            # Skip minified JS and compiled public asset bundles (ENV-110)
-            if name_lower.endswith((".min.js", ".min.mjs", ".min.cjs")):
+            # Skip minified JS, compiled public asset bundles (ENV-110), and auto-generated build wrappers (ENV-114)
+            if name_lower in ("gradlew", "mvnw") or name_lower.endswith((".min.js", ".min.mjs", ".min.cjs")):
                 continue
             if (
                 suffix in (".js", ".mjs", ".cjs")

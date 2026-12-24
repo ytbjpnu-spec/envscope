@@ -1382,6 +1382,83 @@ class TestBacklogHardening(unittest.TestCase):
             report2 = run_audit(root2)
             self.assertEqual(report2.findings, [])
 
+    def test_compose_nested_interpolation_and_injected_env_vars(self) -> None:
+        """ENV-115, ENV-139, ENV-141: Compose nested ${OUTER:-...${INNER:-x}} and synthesized container env vars."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "POSTGRES_PASSWORD=secret\n"
+                "AWS_S3_BUCKET=bucket\n"
+                "ACME_DNS_PROVIDER=cloudflare\n",
+                encoding="utf-8",
+            )
+            (root / "docker-compose.yml").write_text(
+                "services:\n"
+                "  app:\n"
+                "    command:\n"
+                "      - --acme.${ACME_CHALLENGE_SETTING_1:-dnschallenge.provider=${ACME_DNS_PROVIDER:-cloudflare}}\n"
+                "    environment:\n"
+                '      DATABASE_URL: "ecto://postgres:${POSTGRES_PASSWORD}@postgres/app"\n'
+                '      S3_BUCKET: "${AWS_S3_BUCKET:-bucket}"\n',
+                encoding="utf-8",
+            )
+            (root / "runtime.exs").write_text(
+                'db = System.get_env("DATABASE_URL") || raise "missing"\n'
+                'b = System.get_env("S3_BUCKET")\n',
+                encoding="utf-8",
+            )
+            report = run_audit(root)
+            drf001_vars = {f.variable for f in report.findings if f.rule_id == "DRF001"}
+            drf002_vars = {f.variable for f in report.findings if f.rule_id == "DRF002"}
+            self.assertNotIn("DATABASE_URL", drf001_vars)
+            self.assertNotIn("S3_BUCKET", drf001_vars)
+            self.assertNotIn("ACME_DNS_PROVIDER", drf002_vars)
+
+    def test_elixir_config_get_env_optional_and_sibling_env_templates(self) -> None:
+        """ENV-138, ENV-143: Elixir config keyword System.get_env/1 optionality and .env.production.example merge."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text("DEV_ONLY=1\n", encoding="utf-8")
+            (root / ".env.production.example").write_text("PROD_HOST=example.com\n", encoding="utf-8")
+            (root / "config").mkdir()
+            (root / "config" / "runtime.exs").write_text(
+                'config :app, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")\n'
+                'config :app, :oauth,\n'
+                '  client_id: System.get_env("OAUTH_CLIENT_ID"),\n'
+                '  host: System.get_env("PROD_HOST") || raise("missing")\n',
+                encoding="utf-8",
+            )
+            report = run_audit(root)
+            by_var = {f.variable: f for f in report.findings if f.rule_id == "DRF001"}
+            self.assertNotIn("PROD_HOST", by_var)
+            self.assertEqual(by_var["DNS_CLUSTER_QUERY"].severity, "warning")
+            self.assertEqual(by_var["OAUTH_CLIENT_ID"].severity, "warning")
+
+    def test_ignore_agents_claude_vendor_gradlew_builtins_and_broken_pipe(self) -> None:
+        """ENV-114, ENV-140, ENV-142, ENV-144: Skip .agents/.claude/vendor/gradlew, JAVA_HOME/ANDROID_HOME, and handle BrokenPipeError."""
+        from unittest.mock import patch
+        from envscope import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text("REAL_VAR=1\n", encoding="utf-8")
+            (root / "app.py").write_text('import os\nprint(os.environ["REAL_VAR"], os.getenv("JAVA_HOME"), os.getenv("ANDROID_HOME"))\n', encoding="utf-8")
+            (root / "gradlew").write_text('#!/bin/sh\necho "$APP_HOME"\n', encoding="utf-8")
+            for rel, code in [
+                (".agents/skills/tool.mjs", "console.log(process.env.AGENT_NOISE);\n"),
+                (".claude/hook.mjs", "console.log(process.env.CLAUDE_NOISE);\n"),
+                ("vendor/pkg/lib.php", "<?php getenv('VENDOR_NOISE');\n"),
+            ]:
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(code, encoding="utf-8")
+            report = run_audit(root)
+            self.assertEqual(report.findings, [])
+
+            with patch("builtins.print", side_effect=BrokenPipeError()):
+                rc = cli.main(["check", str(root)])
+            self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

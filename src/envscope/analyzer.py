@@ -18,11 +18,24 @@ DEFAULT_TEMPLATE_CANDIDATES = (
     ".env.sample",
     ".env.default",
     ".env.prod.default",
+    ".env.production.example",
+    ".env.prod.example",
+    ".env.local.example",
+    ".env.development.example",
+    ".env.dev.example",
     ".sample.env",
     ".example.env",
     ".template.env",
     ".envrc.example",
     ".env.schema",
+)
+SIBLING_ENV_TEMPLATES = (
+    ".env.production.example",
+    ".env.prod.example",
+    ".env.local.example",
+    ".env.development.example",
+    ".env.dev.example",
+    ".env.prod.default",
 )
 DEFAULT_CONTRACT_NAME = "envscope.toml"
 
@@ -105,6 +118,13 @@ def run_audit(
             raise ValueError("Specified template file does not exist.")
         template_entries, parse_findings = parse_dotenv_file(effective_template, rel_root=root, include_commented_templates=True)
     declared_names: Set[str] = {e.name for e in template_entries} | set(rules.keys())
+    # Merge sibling environment-specific example templates (e.g. .env.production.example) into declared_names (ENV-143)
+    if template_path is None and effective_template:
+        for sibling_name in SIBLING_ENV_TEMPLATES:
+            sibling_path = (root / sibling_name).resolve()
+            if sibling_path.is_file() and sibling_path != effective_template:
+                sib_entries, _ = parse_dotenv_file(sibling_path, rel_root=root, include_commented_templates=True)
+                declared_names.update(e.name for e in sib_entries)
 
     # 2. Scan repository source & infra files
     code_refs, scanned_files, ignores_by_file = scan_repository(
@@ -146,6 +166,8 @@ def run_audit(
         for var_name, refs in sorted(code_var_map.items()):
             if var_name not in declared_names:
                 if all(r.is_static_declaration for r in refs):
+                    continue
+                if any(r.source_kind == "docker_env_inject" for r in refs):
                     continue
                 has_static_decl = any(r.is_static_declaration for r in refs)
                 first_ref = next((r for r in refs if not r.is_static_declaration), refs[0])

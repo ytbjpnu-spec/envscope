@@ -777,9 +777,14 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                         if close_p != -1 and at(close_p + 1) == "||":
                             # System.get_env("KEY") || raise ... is required, not defaulted (ENV-039).
                             has_default = at(close_p + 2) not in ("raise", "throw", "exit")
-                        # Conditional / nil guard: `if System.get_env("VAR") do`, `if v = System.get_env("VAR") do`, `System.get_env("VAR") == nil`, `is_nil(System.get_env("VAR"))` (ENV-102, ENV-116)
-                        if not has_default:
-                            if i > 0 and values[i - 1] in ("if", "unless", "!", "not"):
+                        # Conditional / nil guard or config keyword value (`key: System.get_env("VAR")`, `config :app, :k, System.get_env("VAR")`) (ENV-102, ENV-116, ENV-138)
+                        is_or_raise = (
+                            close_p != -1
+                            and at(close_p + 1) == "||"
+                            and at(close_p + 2) in ("raise", "throw", "exit")
+                        )
+                        if not has_default and not is_or_raise:
+                            if i > 0 and values[i - 1] in ("if", "unless", "!", "not", ":", ","):
                                 has_default = True
                             elif i >= 3 and values[i - 1] == "=" and values[i - 3] in ("if", "unless"):
                                 has_default = True
