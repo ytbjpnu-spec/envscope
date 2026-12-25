@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-from envscope.code_scanner import extract_inline_ignores, scan_repository
+from envscope.code_scanner import IGNORED_BUILTIN_VARS, extract_inline_ignores, scan_repository
 from envscope.contract import load_contract, validate_entries_against_contract
 from envscope.dotenv_parser import parse_dotenv_file
 from envscope.models import AuditReport, ContractRule, EnvEntry, Finding
@@ -190,7 +190,7 @@ def run_audit(
                 )
 
         for entry in template_entries:
-            if entry.name in ignored_vars_set or entry.is_commented:
+            if entry.name in ignored_vars_set or entry.name in IGNORED_BUILTIN_VARS or entry.is_commented:
                 continue
             if entry.name not in code_var_map:
                 raw_findings.append(

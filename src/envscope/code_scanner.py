@@ -103,6 +103,8 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "USERPROFILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME",
     # JVM/Android toolchain built-ins (ENV-114)
     "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT",
+    # Gunicorn/Uvicorn/Heroku runtime built-ins (ENV-147)
+    "WEB_CONCURRENCY", "GUNICORN_CMD_ARGS", "UVICORN_WORKERS",
 }
 
 TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e", "testchild", "testutil", "testutils", "testhelpers", "proxytest"}
@@ -881,6 +883,82 @@ def _scan_js_ts(text: str, file_path: str, source_kind: str, include_builtins: b
                             seen_all.add((key, line_no))
                             call_has_def = h_has_def or len(args) > k_idx + 1
                             refs.append(EnvReference(key, file_path, line_no, source_kind, has_default=call_has_def))
+
+    # Detect Zod environment schemas parsed from process.env (ENV-146):
+    #   const envSchema = z.object({ KEY: z.string().default(...) }); envSchema.safeParse(process.env)
+    #   z.object({ KEY: z.string() }).parse(process.env)
+    if re.search(r"\.(?:safeParse|parse)\(\s*process\.env\b", text):
+        zod_bodies: List[Tuple[str, int]] = []
+        # 1) Inline z.object({ ... }).safeParse(process.env) / .parse(process.env)
+        for zm in re.finditer(r"\bz\.object\s*\(\s*\{", text):
+            open_b = zm.end() - 1
+            depth = 1
+            pos = open_b + 1
+            while pos < len(text) and depth > 0 and pos - open_b < 20000:
+                if text[pos] == "{":
+                    depth += 1
+                elif text[pos] == "}":
+                    depth -= 1
+                pos += 1
+            if depth != 0:
+                continue
+            tail_after = text[pos:pos + 120]
+            if re.match(r"^\s*\)\s*(?:\.[A-Za-z0-9_]+\([^)]*\)\s*)*\.(?:safeParse|parse)\(\s*process\.env\b", tail_after):
+                zod_bodies.append((text[open_b + 1:pos - 1], text.count("\n", 0, open_b + 1) + 1))
+            else:
+                # 2) Named schema: const <name> = z.object({ ... }) ... <name>.safeParse(process.env)
+                line_start = text.rfind("\n", 0, zm.start()) + 1
+                lhs = text[line_start:zm.start()]
+                nm = re.search(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*$", lhs)
+                if nm and re.search(rf"\b{re.escape(nm.group(1))}\s*\.(?:safeParse|parse)\(\s*process\.env\b", text):
+                    zod_bodies.append((text[open_b + 1:pos - 1], text.count("\n", 0, open_b + 1) + 1))
+
+        for zbody, zbase_line in zod_bodies:
+            # Extract top-level UPPER_SNAKE keys inside z.object({ ... })
+            b_depth = 0
+            p_depth = 0
+            cur_key: str | None = None
+            cur_line = zbase_line
+            cur_expr: List[str] = []
+
+            def _flush_zod_key() -> None:
+                nonlocal cur_key, cur_expr
+                if not cur_key:
+                    return
+                expr_str = " ".join(cur_expr)
+                has_def = bool(re.search(r"\.(?:default|optional|nullish|catch)\s*\(", expr_str))
+                if (cur_key, cur_line) not in seen_all:
+                    seen_all.add((cur_key, cur_line))
+                    refs.append(EnvReference(cur_key, file_path, cur_line, source_kind, has_default=has_def))
+                cur_key = None
+                cur_expr = []
+
+            for rel_idx, zline in enumerate(zbody.splitlines()):
+                zstrip = zline.strip()
+                if not zstrip or zstrip.startswith(("//", "/*", "*")):
+                    continue
+                if b_depth == 0 and p_depth == 0:
+                    km = re.match(r"^['\"]?([A-Z][A-Z0-9_]{1,})['\"]?\s*:\s*(.*)$", zstrip)
+                    if km:
+                        _flush_zod_key()
+                        cur_key = km.group(1)
+                        cur_line = zbase_line + rel_idx
+                        cur_expr = [km.group(2)]
+                    elif cur_key:
+                        cur_expr.append(zstrip)
+                elif cur_key:
+                    cur_expr.append(zstrip)
+                for ch in zstrip:
+                    if ch == "{":
+                        b_depth += 1
+                    elif ch == "}":
+                        b_depth = max(0, b_depth - 1)
+                    elif ch == "(":
+                        p_depth += 1
+                    elif ch == ")":
+                        p_depth = max(0, p_depth - 1)
+            _flush_zod_key()
+
     return refs
 
 
@@ -888,6 +966,9 @@ def _scan_k8s_yaml(text: str, file_path: str) -> List[EnvReference]:
     """Detect env variable names declared under Kubernetes manifest `env:` blocks."""
     refs: List[EnvReference] = []
     if "apiVersion:" not in text or "kind:" not in text:
+        return refs
+    # Skip Tekton pipeline/task/stepAction manifests whose env blocks bind $(params.*) (ENV-126)
+    if re.search(r"^\s*apiVersion:\s*['\"]?tekton\.dev/", text, re.M):
         return refs
 
     in_env_block = False
@@ -910,6 +991,7 @@ def _scan_k8s_yaml(text: str, file_path: str) -> List[EnvReference]:
             m = K8S_ENV_NAME_PATTERN.match(line)
             if m:
                 has_bound_value = False
+                is_tekton_param = False
                 for nxt in lines[idx + 1:]:
                     ns = nxt.strip()
                     if not ns or ns.startswith("#"):
@@ -919,7 +1001,11 @@ def _scan_k8s_yaml(text: str, file_path: str) -> List[EnvReference]:
                         break
                     if ns.startswith(("value:", "valueFrom:")):
                         has_bound_value = True
+                        if "$(params." in ns or "$(workspaces." in ns or "$(results." in ns:
+                            is_tekton_param = True
                         break
+                if is_tekton_param:
+                    continue
                 refs.append(
                     EnvReference(
                         name=m.group(1),
@@ -1043,11 +1129,47 @@ def _go_has_empty_fallback(lines: List[str], idx: int) -> bool:
     return False
 
 
+def _extract_go_env_helpers(text: str) -> Tuple[str, Dict[str, Tuple[int, bool]]]:
+    """Extract Go functions/methods delegating a string param to os.Getenv/os.LookupEnv (ENV-098, ENV-125, ENV-145)."""
+    pkg_m = _GO_PKG_RE.search(text)
+    pkg = pkg_m.group(1) if pkg_m else ""
+    helpers: Dict[str, Tuple[int, bool]] = {}
+    for fm in re.finditer(r"\bfunc\s+(?:\([^)]*\)\s*)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)[^{]*\{", text):
+        fn_name = fm.group(1)
+        raw_params = fm.group(2).strip()
+        if not raw_params:
+            continue
+        param_names: List[str] = []
+        for pitem in _split_top_level_commas(raw_params):
+            pm = re.match(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)\b", pitem)
+            if pm:
+                param_names.append(pm.group(1))
+        if not param_names:
+            continue
+        depth = 1
+        pos = fm.end()
+        while pos < len(text) and depth > 0 and pos - fm.end() < 4000:
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            pos += 1
+        body = text[fm.end():pos]
+        for p_idx, pname in enumerate(param_names):
+            if re.search(rf"\bos\.(?:Getenv|LookupEnv)\(\s*{re.escape(pname)}\s*\)", body):
+                body_has_def = len(param_names) >= 2 or '== ""' in body or "!ok" in body or '!= ""' in body
+                helpers[fn_name] = (p_idx, body_has_def)
+                break
+    return pkg, helpers
+
+
 def _scan_go(
     text: str,
     file_path: str,
     repo_go_consts: Dict[Tuple[str, str], str] | None = None,
     repo_go_structs: Dict[Tuple[str, str], List[Tuple[str, bool, int]]] | None = None,
+    repo_go_helpers: Dict[Tuple[str, str], Tuple[int, bool]] | None = None,
 ) -> List[EnvReference]:
     lines = text.splitlines()
     refs: List[EnvReference] = []
@@ -1174,35 +1296,12 @@ def _scan_go(
                     seen.add((full_key, proc_line))
                     refs.append(EnvReference(name=full_key, file_path=file_path, line=proc_line, source_kind="go", has_default=fdef))
 
-    # 5. Single-file Go local env wrapper helpers: `func readBool(name string, def bool) ... os.Getenv(name)` (ENV-098)
-    go_helpers: Dict[str, Tuple[int, bool]] = {}
-    for fm in re.finditer(r"\bfunc\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)[^{]*\{", text):
-        fn_name = fm.group(1)
-        raw_params = fm.group(2).strip()
-        if not raw_params:
-            continue
-        param_names: List[str] = []
-        for pitem in _split_top_level_commas(raw_params):
-            pm = re.match(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)\b", pitem)
-            if pm:
-                param_names.append(pm.group(1))
-        if not param_names:
-            continue
-        depth = 1
-        pos = fm.end()
-        while pos < len(text) and depth > 0 and pos - fm.end() < 4000:
-            ch = text[pos]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            pos += 1
-        body = text[fm.end():pos]
-        for p_idx, pname in enumerate(param_names):
-            if re.search(rf"\bos\.(?:Getenv|LookupEnv)\(\s*{re.escape(pname)}\s*\)", body):
-                body_has_def = len(param_names) >= 2 or '== ""' in body or "!ok" in body
-                go_helpers[fn_name] = (p_idx, body_has_def)
-                break
+    # 5. Same-file and same-package Go env wrapper helpers (ENV-098, ENV-125, ENV-145)
+    _, go_helpers = _extract_go_env_helpers(text)
+    if repo_go_helpers and pkg:
+        for (hpkg, hname), hspec in repo_go_helpers.items():
+            if hpkg == pkg and hname not in go_helpers:
+                go_helpers[hname] = hspec
 
     if go_helpers:
         h_alt = "|".join(re.escape(h) for h in sorted(go_helpers, key=len, reverse=True))
@@ -1503,6 +1602,7 @@ def _scan_docker(text: str, file_path: str) -> List[EnvReference]:
     """Scan runtime ENV, shell-form CMD/ENTRYPOINT (ENV-092), and BuildKit heredocs (ENV-089); ignore build-only ARG."""
     import shlex
     refs: List[EnvReference] = []
+    declared_args: Set[str] = set()
     logical = ""
     start = 1
     heredoc_delim: str | None = None
@@ -1544,6 +1644,20 @@ def _scan_docker(text: str, file_path: str) -> List[EnvReference]:
         if line.rstrip().endswith("\\"):
             continue
 
+        if re.match(r"^\s*FROM\s+", logical, re.I):
+            declared_args.clear()
+            logical = ""
+            continue
+
+        arg_m = re.match(r"^\s*ARG\s+(.+)", logical, re.I)
+        if arg_m:
+            for token in arg_m.group(1).split():
+                ak = token.partition("=")[0].strip()
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ak):
+                    declared_args.add(ak)
+            logical = ""
+            continue
+
         cmd_m = re.match(r"^\s*(?:CMD|ENTRYPOINT)\s+(.+)", logical, re.I)
         if cmd_m:
             cmd_body = cmd_m.group(1).strip()
@@ -1570,6 +1684,9 @@ def _scan_docker(text: str, file_path: str) -> List[EnvReference]:
         for part in parts:
             key, sep, val = part.partition("=")
             if sep and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                # Skip ARG -> ENV build-arg passthrough (ENV FOO=${FOO} / ENV FOO=$FOO) (ENV-106)
+                if key in declared_args and val in (f"${key}", f"${{{key}}}"):
+                    continue
                 is_static = bool(val) and "$" not in val
                 refs.append(EnvReference(key, file_path, start, "docker", has_default=True, is_static_declaration=is_static))
     return refs
@@ -1812,6 +1929,7 @@ def scan_file(
     repo_go_consts: Dict[Tuple[str, str], str] | None = None,
     repo_py_env_helpers: Dict[str, Tuple[int, bool]] | None = None,
     repo_go_structs: Dict[Tuple[str, str], List[Tuple[str, bool, int]]] | None = None,
+    repo_go_helpers: Dict[Tuple[str, str], Tuple[int, bool]] | None = None,
 ) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
     """Scan a single source or config file and return (references, inline_ignores)."""
     rel_path = str(path.relative_to(rel_root))
@@ -1838,7 +1956,13 @@ def scan_file(
         from envscope.literal_scanner import scan_literal_source
         return scan_literal_source(text, rel_path, suffix), ignores
     if suffix == ".go":
-        return _scan_go(text, rel_path, repo_go_consts=repo_go_consts, repo_go_structs=repo_go_structs), ignores
+        return _scan_go(
+            text,
+            rel_path,
+            repo_go_consts=repo_go_consts,
+            repo_go_structs=repo_go_structs,
+            repo_go_helpers=repo_go_helpers,
+        ), ignores
     if suffix == ".rs":
         from envscope.literal_scanner import scan_clap_attributes
         return _scan_rust(text, rel_path) + scan_clap_attributes(text, rel_path), ignores
@@ -1887,6 +2011,7 @@ def scan_repository(
     scanned_count = 0
     repo_go_consts: Dict[Tuple[str, str], str] = {}
     repo_go_structs: Dict[Tuple[str, str], List[Tuple[str, bool, int]]] = {}
+    repo_go_helpers: Dict[Tuple[str, str], Tuple[int, bool]] = {}
     repo_py_env_helpers: Dict[str, Tuple[int, bool]] = {}
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -1911,6 +2036,10 @@ def scan_repository(
                 if spkg:
                     for sname, sfields in file_structs.items():
                         repo_go_structs.setdefault((spkg, sname), sfields)
+                hpkg, file_helpers = _extract_go_env_helpers(src_text)
+                if hpkg:
+                    for hname, hspec in file_helpers.items():
+                        repo_go_helpers.setdefault((hpkg, hname), hspec)
             elif fl.endswith(".py"):
                 for hname, hspec in _extract_python_env_helpers(src_text).items():
                     if "env" in hname.lower() and hname.lower() not in _PY_GENERIC_HELPER_NAMES:
@@ -1987,6 +2116,7 @@ def scan_repository(
                 repo_go_consts=repo_go_consts,
                 repo_py_env_helpers=repo_py_env_helpers,
                 repo_go_structs=repo_go_structs,
+                repo_go_helpers=repo_go_helpers,
             )
             scanned_count += 1
             if file_ignores:

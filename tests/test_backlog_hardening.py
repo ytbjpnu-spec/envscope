@@ -1459,6 +1459,124 @@ class TestBacklogHardening(unittest.TestCase):
                 rc = cli.main(["check", str(root)])
             self.assertEqual(rc, 0)
 
+    def test_zod_env_schema_extraction_named_and_inline(self) -> None:
+        """ENV-146: Extract Zod z.object({...}).safeParse(process.env) and .parse(process.env) env schemas."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "STORE_APP_DATA_ROOT=/DATA/AppData\n"
+                "REQUIRED_TOKEN=placeholder\n"
+                "INLINE_PORT=3000\n",
+                encoding="utf-8",
+            )
+            (root / "env.ts").write_text(
+                'import { z } from "zod";\n'
+                'const envSchema = z.object({\n'
+                '  STORE_APP_DATA_ROOT: z.string().default("/DATA/AppData"),\n'
+                '  REQUIRED_TOKEN: z.string().min(1),\n'
+                '  OPTIONAL_FLAG: z.string().optional(),\n'
+                '});\n'
+                'export const env = envSchema.safeParse(process.env);\n'
+                'const inlineEnv = z.object({\n'
+                '  INLINE_PORT: z.coerce.number().default(3000),\n'
+                '}).parse(process.env);\n'
+                '// Non-env Zod schema should NOT be extracted\n'
+                'const userSchema = z.object({ USER_ROLE: z.string() });\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("STORE_APP_DATA_ROOT", by_name)
+            self.assertTrue(by_name["STORE_APP_DATA_ROOT"].has_default)
+            self.assertIn("REQUIRED_TOKEN", by_name)
+            self.assertFalse(by_name["REQUIRED_TOKEN"].has_default)
+            self.assertIn("OPTIONAL_FLAG", by_name)
+            self.assertTrue(by_name["OPTIONAL_FLAG"].has_default)
+            self.assertIn("INLINE_PORT", by_name)
+            self.assertTrue(by_name["INLINE_PORT"].has_default)
+            self.assertNotIn("USER_ROLE", by_name)
+
+            report = run_audit(root)
+            drf002 = [f for f in report.findings if f.rule_id == "DRF002"]
+            self.assertEqual(drf002, [])
+
+    def test_go_package_helpers_and_empty_string_default(self) -> None:
+        """ENV-125 & ENV-145: Cross-file Go package env helpers (overrideInt(&dst, key)) and getEnv(key, "")."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text("MAX_RETRIES=3\n", encoding="utf-8")
+            (root / "helpers.go").write_text(
+                'package relay\n'
+                'import "os"\n'
+                'func overrideInt(dst *int, key string) {\n'
+                '    if v := os.Getenv(key); v != "" { _ = v }\n'
+                '}\n'
+                'func getEnv(key, fallback string) string {\n'
+                '    if v := os.Getenv(key); v != "" { return v }\n'
+                '    return fallback\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "config.go").write_text(
+                'package relay\n'
+                'func Load() {\n'
+                '    var retries int\n'
+                '    overrideInt(&retries, "MAX_RETRIES")\n'
+                '    _ = getEnv("REINS_WEBHOOKS", "")\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("MAX_RETRIES", by_name)
+            self.assertTrue(by_name["MAX_RETRIES"].has_default)
+            self.assertIn("REINS_WEBHOOKS", by_name)
+            self.assertTrue(by_name["REINS_WEBHOOKS"].has_default)
+
+            report = run_audit(root)
+            by_var = {f.variable: f for f in report.findings if f.rule_id == "DRF001"}
+            self.assertEqual(by_var["REINS_WEBHOOKS"].severity, "warning")
+            self.assertEqual([f for f in report.findings if f.rule_id == "DRF002"], [])
+
+    def test_docker_arg_to_env_tekton_params_and_web_concurrency(self) -> None:
+        """ENV-106, ENV-126 & ENV-147: Skip Dockerfile ARG->ENV passthrough, Tekton $(params.*), and WEB_CONCURRENCY DRF002."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "WEB_CONCURRENCY=2\n"
+                "APP_PORT=8000\n",
+                encoding="utf-8",
+            )
+            (root / "app.py").write_text('import os\nPORT = os.getenv("APP_PORT", "8000")\n', encoding="utf-8")
+            (root / "Dockerfile").write_text(
+                "FROM python:3.12-slim\n"
+                "ARG BUILD_SHA=dev\n"
+                "ENV BUILD_SHA=${BUILD_SHA}\n"
+                "ENV RUNTIME_FLAG=1\n",
+                encoding="utf-8",
+            )
+            (root / "tekton-task.yaml").write_text(
+                "apiVersion: tekton.dev/v1\n"
+                "kind: Task\n"
+                "metadata:\n"
+                "  name: build\n"
+                "spec:\n"
+                "  steps:\n"
+                "    - name: run\n"
+                "      env:\n"
+                "        - name: IMAGE_TAG\n"
+                "          value: $(params.image-tag)\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertNotIn("BUILD_SHA", names)
+            self.assertNotIn("IMAGE_TAG", names)
+            self.assertIn("RUNTIME_FLAG", names)
+
+            report = run_audit(root)
+            self.assertEqual(report.findings, [])
+
 
 if __name__ == "__main__":
     unittest.main()
