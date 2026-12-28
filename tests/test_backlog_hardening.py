@@ -1577,6 +1577,99 @@ class TestBacklogHardening(unittest.TestCase):
             report = run_audit(root)
             self.assertEqual(report.findings, [])
 
+    def test_shell_block_locals_and_rust_cargo_crate_name(self) -> None:
+        """ENV-132 & ENV-149: Suppress block-scoped shell locals (`if ... DNAME=...; echo ${DNAME}; fi`) and CARGO_CRATE_NAME."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text("POSTGRES_DB=app\n", encoding="utf-8")
+            (root / "entrypoint.sh").write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ -f .env ]]; then\n'
+                '  DNAME="${POSTGRES_DB:-app}"\n'
+                '  echo "Using ${DNAME}"\n'
+                'fi\n'
+                'run_fn() {\n'
+                '  local INNER_VAL="ok"\n'
+                '  echo "${INNER_VAL}"\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "lib.rs").write_text(
+                'pub const CRATE: &str = env!("CARGO_CRATE_NAME");\n'
+                'pub const BIN: &str = env!("CARGO_BIN_NAME");\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertIn("POSTGRES_DB", names)
+            self.assertNotIn("DNAME", names)
+            self.assertNotIn("INNER_VAL", names)
+            self.assertNotIn("CARGO_CRATE_NAME", names)
+            self.assertNotIn("CARGO_BIN_NAME", names)
+            report = run_audit(root)
+            self.assertEqual(report.findings, [])
+
+    def test_js_cross_file_imported_env_wrapper(self) -> None:
+        """ENV-133: Track cross-file imported TS/JS env helper functions (`import { readEnv } from './config/env'`)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "API_BASE_URL=https://api.example.com\n"
+                "WEBHOOK_TIMEOUT_MS=5000\n",
+                encoding="utf-8",
+            )
+            (root / "config").mkdir()
+            (root / "config" / "env.ts").write_text(
+                'export function readEnv(key: string, fallback?: string): string {\n'
+                '  return process.env[key] ?? fallback ?? "";\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "service.ts").write_text(
+                'import { readEnv } from "./config/env";\n'
+                'export const apiUrl = readEnv("API_BASE_URL");\n'
+                'export const timeout = readEnv("WEBHOOK_TIMEOUT_MS", "5000");\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertIn("API_BASE_URL", names)
+            self.assertIn("WEBHOOK_TIMEOUT_MS", names)
+            report = run_audit(root)
+            self.assertEqual(report.findings, [])
+
+    def test_java_map_environment_helper_extraction(self) -> None:
+        """ENV-148: Track Java local helper methods taking Map<String, String> environment and String key."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "SHARE_CONCURRENCY=2\n"
+                "QBITTORRENT_POLL_INTERVAL_MILLIS=1000\n",
+                encoding="utf-8",
+            )
+            (root / "ShareConfiguration.java").write_text(
+                'import java.util.Map;\n'
+                'class ShareConfiguration {\n'
+                '    static void load(Map<String, String> environment) {\n'
+                '        int c = parseInteger(environment, "SHARE_CONCURRENCY", 2);\n'
+                '        int p = parseInteger(environment, "QBITTORRENT_POLL_INTERVAL_MILLIS", 1000);\n'
+                '    }\n'
+                '    private static int parseInteger(Map<String, String> environment, String key, int def) {\n'
+                '        String raw = environment.get(key);\n'
+                '        return raw == null ? def : Integer.parseInt(raw);\n'
+                '    }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("SHARE_CONCURRENCY", by_name)
+            self.assertTrue(by_name["SHARE_CONCURRENCY"].has_default)
+            self.assertIn("QBITTORRENT_POLL_INTERVAL_MILLIS", by_name)
+            self.assertTrue(by_name["QBITTORRENT_POLL_INTERVAL_MILLIS"].has_default)
+            report = run_audit(root)
+            self.assertEqual(report.findings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,11 +84,12 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "NEXT_RUNTIME",
     "BUNDLE_GEMFILE", "BUNDLE_PATH", "BUNDLE_WITHOUT", "BUNDLE_DEPLOYMENT",
     "BUNDLE_FORCE_RUBY_PLATFORM", "RAILS_ENV", "CODESPACES", "TEST_ENV_NUMBER",
-    # Rust/Cargo compile-time & runtime built-ins (ENV-047)
+    # Rust/Cargo compile-time & runtime built-ins (ENV-047, ENV-149)
     "CARGO_MANIFEST_DIR", "CARGO_PKG_VERSION", "CARGO_PKG_NAME", "CARGO_PKG_AUTHORS",
     "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE", "CARGO_PKG_REPOSITORY",
     "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL",
-    "CARGO_PROFILE_RELEASE_DEBUG", "OUT_DIR", "RUST_BACKTRACE", "RUST_LOG", "RUSTFLAGS",
+    "CARGO_PROFILE_RELEASE_DEBUG", "CARGO_CRATE_NAME", "CARGO_BIN_NAME",
+    "CARGO_PRIMARY_PACKAGE", "OUT_DIR", "RUST_BACKTRACE", "RUST_LOG", "RUSTFLAGS",
     # Go runtime/toolchain built-ins (ENV-061)
     "GORACE", "GODEBUG", "GOMAXPROCS", "GOWORK", "GOPATH", "GOROOT",
     "GOOS", "GOARCH", "GOPROXY", "GOSUMDB",
@@ -693,7 +694,67 @@ def scan_python_source(
 
     return refs
 
-def _scan_js_ts(text: str, file_path: str, source_kind: str, include_builtins: bool = False) -> List[EnvReference]:
+def _extract_js_env_helpers(text: str) -> Dict[str, Tuple[int, bool]]:
+    """Extract JS/TS functions/arrow functions delegating a param to process.env[param] (ENV-093, ENV-133)."""
+    param_aliases = set(
+        re.findall(r"\b([a-zA-Z_$][a-zA-Z0-9_$]*)(?:\s*:\s*[^=,)\n]+)?\s*=\s*process\.env\b", text)
+    )
+    param_aliases.update(
+        re.findall(r"\b([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:\s*(?:NodeJS\.)?ProcessEnv\b", text)
+    )
+    env_sources_re = "|".join([r"process\.env"] + [re.escape(a) for a in sorted(param_aliases)])
+    js_helpers: Dict[str, Tuple[int, bool]] = {}
+    fn_decl_re = re.compile(
+        r"(?:function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)(?:\s*<[^>]*>)?\s*\(([^)]*)\)|"
+        r"(?:const|let)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*(?:<[^>]*>\s*)?\(([^)]*)\)(?:\s*:[^=\n]+)?\s*=>)"
+    )
+    for fm in fn_decl_re.finditer(text):
+        fn_name = fm.group(1) or fm.group(3)
+        raw_params = fm.group(2) if fm.group(1) else fm.group(4)
+        if not fn_name or not raw_params:
+            continue
+        param_items = _split_top_level_commas(raw_params)
+        param_names: List[str] = []
+        has_opt_param = False
+        for pi in param_items:
+            p_clean = pi.strip()
+            if "=" in p_clean or "?" in p_clean.split(":")[0]:
+                has_opt_param = True
+            pm = re.match(r"([a-zA-Z_$][a-zA-Z0-9_$]*)", p_clean)
+            param_names.append(pm.group(1) if pm else "")
+        body_start = fm.end()
+        brace_pos = text.find("{", body_start, min(len(text), body_start + 80))
+        if brace_pos != -1:
+            depth = 1
+            pos = brace_pos + 1
+            while pos < len(text) and depth > 0 and pos - brace_pos < 4000:
+                ch = text[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                pos += 1
+            body = text[brace_pos:pos]
+        else:
+            nl = text.find("\n", body_start)
+            body = text[body_start:nl if nl != -1 else len(text)]
+        for p_idx, pname in enumerate(param_names):
+            if not pname:
+                continue
+            if re.search(rf"(?:{env_sources_re})\[\s*{re.escape(pname)}\s*\]", body):
+                body_has_def = has_opt_param or len(param_names) >= 2 or "??" in body or "||" in body
+                js_helpers[fn_name] = (p_idx, body_has_def)
+                break
+    return js_helpers
+
+
+def _scan_js_ts(
+    text: str,
+    file_path: str,
+    source_kind: str,
+    include_builtins: bool = False,
+    repo_js_env_helpers: Dict[str, Tuple[int, bool]] | None = None,
+) -> List[EnvReference]:
     refs: List[EnvReference] = []
     vite_builtins = {"DEV", "PROD", "MODE", "BASE_URL", "SSR"}
     fallback = re.compile(
@@ -815,50 +876,12 @@ def _scan_js_ts(text: str, file_path: str, source_kind: str, include_builtins: b
                 seen_all.add((key, lno))
                 refs.append(EnvReference(key, file_path, lno, source_kind, has_default=True))
 
-    # Detect single-file JS/TS local wrapper helpers delegating a param to process.env[param] (ENV-093)
-    js_helpers: Dict[str, Tuple[int, bool]] = {}
-    fn_decl_re = re.compile(
-        r"(?:function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)(?:\s*<[^>]*>)?\s*\(([^)]*)\)|"
-        r"(?:const|let)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*(?:<[^>]*>\s*)?\(([^)]*)\)(?:\s*:[^=\n]+)?\s*=>)"
-    )
-    for fm in fn_decl_re.finditer(text):
-        fn_name = fm.group(1) or fm.group(3)
-        raw_params = fm.group(2) if fm.group(1) else fm.group(4)
-        if not fn_name or not raw_params:
-            continue
-        param_items = _split_top_level_commas(raw_params)
-        param_names: List[str] = []
-        has_opt_param = False
-        for pi in param_items:
-            p_clean = pi.strip()
-            if "=" in p_clean or "?" in p_clean.split(":")[0]:
-                has_opt_param = True
-            pm = re.match(r"([a-zA-Z_$][a-zA-Z0-9_$]*)", p_clean)
-            param_names.append(pm.group(1) if pm else "")
-        # Extract body snippet (up to matching brace or next 600 chars)
-        body_start = fm.end()
-        brace_pos = text.find("{", body_start, min(len(text), body_start + 80))
-        if brace_pos != -1:
-            depth = 1
-            pos = brace_pos + 1
-            while pos < len(text) and depth > 0 and pos - brace_pos < 4000:
-                ch = text[pos]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                pos += 1
-            body = text[brace_pos:pos]
-        else:
-            nl = text.find("\n", body_start)
-            body = text[body_start:nl if nl != -1 else len(text)]
-        for p_idx, pname in enumerate(param_names):
-            if not pname:
-                continue
-            if re.search(rf"(?:{env_sources_re})\[\s*{re.escape(pname)}\s*\]", body):
-                body_has_def = has_opt_param or len(param_names) >= 2 or "??" in body or "||" in body
-                js_helpers[fn_name] = (p_idx, body_has_def)
-                break
+    # Detect single-file and cross-file imported JS/TS wrapper helpers delegating a param to process.env[param] (ENV-093, ENV-133)
+    js_helpers = _extract_js_env_helpers(text)
+    if repo_js_env_helpers:
+        for hname, hspec in repo_js_env_helpers.items():
+            if hname not in js_helpers and re.search(rf"\b(?:import|require)\b[^\n;]*\b{re.escape(hname)}\b", text):
+                js_helpers[hname] = hspec
 
     if js_helpers:
         helper_alt = "|".join(re.escape(h) for h in sorted(js_helpers, key=len, reverse=True))
@@ -1530,12 +1553,13 @@ def _scan_regex_lines(
 
 
 def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
-    """Recognize brace expansions; suppress previously assigned top-level local names and track case defaults."""
+    """Recognize brace expansions; suppress previously assigned local names (top-level or block-scoped) and track case defaults."""
     refs: List[EnvReference] = []
     locals_seen: Set[str] = set()
+    block_locals_stack: List[Set[str]] = []
     case_defaulted_stack: List[Set[str]] = []
     control_depth = 0
-    assignment = re.compile(r"^(?:readonly\s+)?([A-Z][A-Z0-9_]{1,})=(?![=])(.*)")
+    assignment = re.compile(r"^\s*(?:(?:local|readonly|declare|typeset)\s+(?:-[A-Za-z]+\s+)*)?([A-Z][A-Z0-9_]{1,})=(?![=])(.*)")
     case_header = re.compile(r"^\s*case\b(.+?)\bin\b")
     for line_no, line in enumerate(text.splitlines(), 1):
         stripped = line.lstrip()
@@ -1543,6 +1567,8 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
             continue
         if re.match(r"^\s*(?:fi|done|esac)\b", line):
             control_depth = max(0, control_depth - 1)
+            if block_locals_stack:
+                block_locals_stack.pop()
             if re.match(r"^\s*esac\b", line) and case_defaulted_stack:
                 case_defaulted_stack.pop()
             continue
@@ -1556,11 +1582,12 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
             case_defaulted_stack.append(hdr_defaults)
 
         active_case_defaults = {v for s in case_defaulted_stack for v in s}
+        active_block_locals = {v for s in block_locals_stack for v in s}
         # Evaluate RHS before recording a simple assignment (self-reference is
         # an external input, e.g. SOURCE=${SOURCE:-/tmp}).
         for m in SHELL_VAR_PATTERN.finditer(line):
             name = m.group(1)
-            if name in locals_seen:
+            if name in locals_seen or name in active_block_locals:
                 continue
             has_default = (
                 m.group(0)[2 + len(name):].startswith((":-", "-", ":=", "=", ":+", "+"))
@@ -1570,23 +1597,29 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
 
         if re.match(r"^\s*unset\b", line):
             locals_seen.clear()
+            for bs in block_locals_stack:
+                bs.clear()
             continue
 
         opens_block = bool(re.match(r"^\s*(?:if|for|while|until|case)\b", line))
         closes_inline = bool(re.search(r"(?:^|[;\s])(?:fi|done|esac)\b", line))
         if opens_block and not closes_inline:
             control_depth += 1
+            block_locals_stack.append(set())
             continue
         if re.match(r"^\s*(?:function\b|\w+\s*\(\s*\))", line) and "{" in line and "}" not in line:
             control_depth += 1
+            block_locals_stack.append(set())
             continue
         if stripped == "}":
             control_depth = max(0, control_depth - 1)
+            if block_locals_stack:
+                block_locals_stack.pop()
             continue
 
-        # Record top-level local assignments like SCRIPT_DIR=$(...) or SOURCE=${SOURCE:-/tmp} (ENV-108)
+        # Record top-level or block-scoped local assignments (ENV-108, ENV-132)
         m = assignment.match(line)
-        if m and control_depth == 0 and not line.rstrip().endswith("\\"):
+        if m and not line.rstrip().endswith("\\"):
             lhs = m.group(1)
             rhs = m.group(2)
             is_env_prefix_cmd = bool(
@@ -1594,7 +1627,10 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
                 and not rhs.lstrip().startswith("$(")
             )
             if not is_env_prefix_cmd:
-                locals_seen.add(lhs)
+                if control_depth == 0:
+                    locals_seen.add(lhs)
+                elif block_locals_stack:
+                    block_locals_stack[-1].add(lhs)
     return refs
 
 
@@ -1930,6 +1966,7 @@ def scan_file(
     repo_py_env_helpers: Dict[str, Tuple[int, bool]] | None = None,
     repo_go_structs: Dict[Tuple[str, str], List[Tuple[str, bool, int]]] | None = None,
     repo_go_helpers: Dict[Tuple[str, str], Tuple[int, bool]] | None = None,
+    repo_js_env_helpers: Dict[str, Tuple[int, bool]] | None = None,
 ) -> Tuple[List[EnvReference], Dict[int, Set[str]]]:
     """Scan a single source or config file and return (references, inline_ignores)."""
     rel_path = str(path.relative_to(rel_root))
@@ -1946,12 +1983,12 @@ def scan_file(
     if suffix == ".py":
         return scan_python_source(text, rel_path, repo_py_env_helpers=repo_py_env_helpers), ignores
     if suffix in (".js", ".jsx", ".mjs", ".cjs"):
-        js_refs = _scan_js_ts(text, rel_path, "javascript", include_builtins)
+        js_refs = _scan_js_ts(text, rel_path, "javascript", include_builtins, repo_js_env_helpers=repo_js_env_helpers)
         if name_lower.endswith(".tmpl.js"):
             js_refs.extend(_scan_template(text, rel_path))
         return js_refs, ignores
     if suffix in (".ts", ".tsx", ".mts", ".cts"):
-        return _scan_js_ts(text, rel_path, "typescript", include_builtins), ignores
+        return _scan_js_ts(text, rel_path, "typescript", include_builtins, repo_js_env_helpers=repo_js_env_helpers), ignores
     if suffix in (".rb", ".rake", ".php", ".ex", ".exs", ".kt", ".kts", ".java", ".erb", ".properties", ".conf"):
         from envscope.literal_scanner import scan_literal_source
         return scan_literal_source(text, rel_path, suffix), ignores
@@ -2013,12 +2050,14 @@ def scan_repository(
     repo_go_structs: Dict[Tuple[str, str], List[Tuple[str, bool, int]]] = {}
     repo_go_helpers: Dict[Tuple[str, str], Tuple[int, bool]] = {}
     repo_py_env_helpers: Dict[str, Tuple[int, bool]] = {}
+    repo_js_env_helpers: Dict[str, Tuple[int, bool]] = {}
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded)
         for filename in sorted(filenames):
             fl = filename.lower()
-            if not (fl.endswith(".go") or fl.endswith(".py")):
+            is_js_ts = fl.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")) and not fl.endswith((".min.js", ".min.mjs", ".min.cjs"))
+            if not (fl.endswith(".go") or fl.endswith(".py") or is_js_ts):
                 continue
             fp = Path(dirpath) / filename
             if fp.is_symlink():
@@ -2044,6 +2083,10 @@ def scan_repository(
                 for hname, hspec in _extract_python_env_helpers(src_text).items():
                     if "env" in hname.lower() and hname.lower() not in _PY_GENERIC_HELPER_NAMES:
                         repo_py_env_helpers.setdefault(hname, hspec)
+            elif is_js_ts and "process.env" in src_text:
+                for hname, hspec in _extract_js_env_helpers(src_text).items():
+                    if "env" in hname.lower():
+                        repo_js_env_helpers.setdefault(hname, hspec)
 
     for dirpath, dirnames, filenames in os.walk(root):
         def _is_virtualenv_env_dir(dirname: str) -> bool:
@@ -2117,6 +2160,7 @@ def scan_repository(
                 repo_py_env_helpers=repo_py_env_helpers,
                 repo_go_structs=repo_go_structs,
                 repo_go_helpers=repo_go_helpers,
+                repo_js_env_helpers=repo_js_env_helpers,
             )
             scanned_count += 1
             if file_ignores:

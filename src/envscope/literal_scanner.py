@@ -435,6 +435,71 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                 if matched_param is not None:
                     jvm_env_wrappers[fname] = (matched_param, body_has_fallback)
 
+        # Java file-local env wrapper methods taking Map<String, String> env + String key (ENV-148)
+        # e.g. `private static int parseInteger(Map<String, String> environment, String key, int def) { ... environment.get(key) ... }`
+        for java_m in re.finditer(
+            r"\b(?:(?:private|protected|public|static|final)\s+)+[A-Za-z0-9_<>\[\]?,\s]+\s+"
+            r"([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)\s*\{",
+            text,
+        ):
+            jname = java_m.group(1)
+            if jname in jvm_env_wrappers or jname in ("if", "for", "while", "switch", "catch"):
+                continue
+            raw_jparams = java_m.group(2).strip()
+            if not raw_jparams:
+                continue
+            # Split top-level commas (respecting generics `<...>`)
+            jparams: List[str] = []
+            jdepth = 0
+            jcur: List[str] = []
+            for ch in raw_jparams:
+                if ch in "<([":
+                    jdepth += 1
+                elif ch in ">)]":
+                    jdepth = max(0, jdepth - 1)
+                if ch == "," and jdepth == 0:
+                    jparams.append("".join(jcur).strip())
+                    jcur = []
+                else:
+                    jcur.append(ch)
+            if jcur:
+                jparams.append("".join(jcur).strip())
+            env_map_params: Set[str] = set()
+            str_params: List[Tuple[int, str]] = []
+            for jp_idx, jp in enumerate(jparams):
+                parts_jp = jp.split()
+                if len(parts_jp) < 2:
+                    continue
+                pname = parts_jp[-1]
+                ptype = " ".join(parts_jp[:-1])
+                if "Map<" in ptype and "String" in ptype:
+                    env_map_params.add(pname)
+                elif ptype.endswith("String") or "String" in parts_jp[-2]:
+                    str_params.append((jp_idx, pname))
+            if not str_params:
+                continue
+            # Extract bounded method body
+            jb_start = java_m.end()
+            jb_depth = 1
+            jb_pos = jb_start
+            while jb_pos < len(text) and jb_depth > 0 and jb_pos - jb_start < 4000:
+                if text[jb_pos] == "{":
+                    jb_depth += 1
+                elif text[jb_pos] == "}":
+                    jb_depth -= 1
+                jb_pos += 1
+            jbody = text[jb_start:jb_pos]
+            for sp_idx, sp_name in str_params:
+                uses_sys = bool(re.search(rf"\bSystem\.getenv\(\s*{re.escape(sp_name)}\s*\)", jbody))
+                uses_map = any(
+                    re.search(rf"\b{re.escape(mp)}\.(?:get|getOrDefault)\(\s*{re.escape(sp_name)}\b", jbody)
+                    for mp in env_map_params
+                )
+                if uses_sys or uses_map:
+                    j_has_def = len(jparams) > sp_idx + 1 or "getOrDefault" in jbody
+                    jvm_env_wrappers[jname] = (sp_idx, j_has_def)
+                    break
+
     def resolve_jvm_key(i: int) -> str | None:
         if is_literal(i):
             return values[i][1:-1]
