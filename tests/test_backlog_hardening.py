@@ -1670,6 +1670,121 @@ class TestBacklogHardening(unittest.TestCase):
             report = run_audit(root)
             self.assertEqual(report.findings, [])
 
+    def test_python_environ_writes_ignored_and_annassign_aliases_tracked(self) -> None:
+        """ENV-151 & ENV-152: Skip os.environ['K']=v writes while tracking ast.AnnAssign env aliases."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "MOD_API_URL=https://api.example.com\n"
+                "FUNC_API_KEY=placeholder\n",
+                encoding="utf-8",
+            )
+            (root / "app.py").write_text(
+                'import os\n'
+                'from typing import Mapping\n\n'
+                'MODULE_ENV: Mapping[str, str] = os.environ\n'
+                'os.environ["WRITTEN_ONLY_VAR"] = "1"\n'
+                'del os.environ["DELETED_ONLY_VAR"]\n\n'
+                'def load_cfg() -> tuple[str, str]:\n'
+                '    local_env: Mapping[str, str] = os.environ\n'
+                '    def inner() -> str:\n'
+                '        return local_env["FUNC_API_KEY"]\n'
+                '    return MODULE_ENV["MOD_API_URL"], inner()\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertNotIn("WRITTEN_ONLY_VAR", names)
+            self.assertNotIn("DELETED_ONLY_VAR", names)
+            self.assertIn("MOD_API_URL", names)
+            self.assertIn("FUNC_API_KEY", names)
+            report = run_audit(root)
+            self.assertEqual(report.findings, [])
+
+    def test_pydantic_field_validation_alias_and_sec002_endpoint_urls(self) -> None:
+        """Pydantic BaseSettings Field(validation_alias=...) extraction and SEC002 public endpoint URL exemption."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                'TRANSMUTE_FFMPEG_ACCEL=none\n'
+                'CUSTOM_API_PORT=8080\n'
+                'OIDC_TOKEN_ENDPOINT="https://auth.chevrier.dev/oauth2/token"\n'
+                'REAL_API_TOKEN=xK9mP2vQ8wR5tN7zL4jH9aB3\n',
+                encoding="utf-8",
+            )
+            (root / "settings.py").write_text(
+                'from pydantic import Field\n'
+                'from pydantic_settings import BaseSettings\n\n'
+                'class Settings(BaseSettings):\n'
+                '    ffmpeg_accel: str = Field(default="none", validation_alias="TRANSMUTE_FFMPEG_ACCEL")\n'
+                '    api_port: int = Field(8080, alias="CUSTOM_API_PORT")\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("TRANSMUTE_FFMPEG_ACCEL", by_name)
+            self.assertTrue(by_name["TRANSMUTE_FFMPEG_ACCEL"].has_default)
+            self.assertNotIn("FFMPEG_ACCEL", by_name)
+            self.assertIn("CUSTOM_API_PORT", by_name)
+
+            report = run_audit(root)
+            sec_vars = {f.variable for f in report.findings if f.rule_id == "SEC002"}
+            self.assertNotIn("OIDC_TOKEN_ENDPOINT", sec_vars)
+            self.assertIn("REAL_API_TOKEN", sec_vars)
+
+    def test_go_func_type_receivers_transitive_wrappers_and_closures(self) -> None:
+        """ENV-150: Track Go func-type receivers, transitive cross-file method wrappers, and local closures."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "SCRUMBOY_ENCRYPTION_KEY=placeholder\n"
+                "MAX_TRELLO_IMPORT_BYTES=33554432\n"
+                "FUNC_TYPE_HOST=localhost\n"
+                "CLOSURE_TOKEN=placeholder\n",
+                encoding="utf-8",
+            )
+            (root / "reader.go").write_text(
+                'package config\n\n'
+                'import ("os"; "strconv"; "strings")\n\n'
+                'type envFunc func(string) string\n\n'
+                'func (e envFunc) String(key, def string) string {\n'
+                '    if v := e(key); v != "" { return v }\n'
+                '    return def\n'
+                '}\n\n'
+                'type envReader struct{}\n'
+                'func (r *envReader) raw(key string) string { v, _ := os.LookupEnv(key); return v }\n'
+                'func (r *envReader) text(key string) string { return strings.TrimSpace(r.raw(key)) }\n'
+                'func (r *envReader) getenvInt(key string, def int) int {\n'
+                '    v := r.raw(key)\n'
+                '    if v == "" { return def }\n'
+                '    n, _ := strconv.Atoi(v)\n'
+                '    return n\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "config.go").write_text(
+                'package config\n\n'
+                'import "os"\n\n'
+                'func Load() {\n'
+                '    r := &envReader{}\n'
+                '    _ = r.text("SCRUMBOY_ENCRYPTION_KEY")\n'
+                '    _ = r.getenvInt("MAX_TRELLO_IMPORT_BYTES", 32<<20)\n'
+                '    e := envFunc(os.Getenv)\n'
+                '    _ = e.String("FUNC_TYPE_HOST", "localhost")\n'
+                '    get := os.Getenv\n'
+                '    _ = get("CLOSURE_TOKEN")\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertIn("SCRUMBOY_ENCRYPTION_KEY", names)
+            self.assertIn("MAX_TRELLO_IMPORT_BYTES", names)
+            self.assertIn("FUNC_TYPE_HOST", names)
+            self.assertIn("CLOSURE_TOKEN", names)
+            report = run_audit(root)
+            self.assertEqual(report.findings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -326,7 +326,13 @@ def audit_template_secrets(
                 )
             )
         )
-        if is_secret_var and not is_secret_file_path and not _looks_like_placeholder(val):
+        is_public_endpoint_url = (
+            entry.name.upper().endswith(("_ENDPOINT", "_URL", "_URI"))
+            and re.match(r"^https?://", val, re.IGNORECASE) is not None
+            and "@" not in val.split("/", 3)[2]
+            and "?" not in val
+        )
+        if is_secret_var and not is_secret_file_path and not is_public_endpoint_url and not _looks_like_placeholder(val):
             # High-entropy or non-trivial literal value inside a tracked template file
             if len(val) >= 16 and _shannon_entropy(val) >= 3.4:
                 findings.append(

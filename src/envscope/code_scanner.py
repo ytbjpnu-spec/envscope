@@ -415,8 +415,33 @@ def scan_python_source(
                 if all_vals:
                     const_dicts[target_name] = (mapping, all_vals)
 
-    # Function-scoped os.environ default parameter aliases & local dict-lookup bindings (ENV-043)
+    def _is_env_rebinding(expr: ast.AST) -> bool:
+        if _is_os_environ_expr(expr):
+            return True
+        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+            return any(_is_env_rebinding(v) for v in expr.values)
+        if isinstance(expr, ast.IfExp):
+            return _is_env_rebinding(expr.body) or _is_env_rebinding(expr.orelse)
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and _is_os_environ_expr(expr.func.value):
+                return True
+            if isinstance(expr.func, ast.Name) and expr.func.id == "dict" and len(expr.args) == 1 and _is_os_environ_expr(expr.args[0]):
+                return True
+        return False
+
+    # Function-scoped & module-scoped os.environ aliases & local dict-lookup bindings (ENV-043, ENV-151)
     func_env_aliases: Dict[ast.AST, Set[str]] = {}
+    module_aliases: Set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            if _is_env_rebinding(stmt.value):
+                module_aliases.add(stmt.targets[0].id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            if _is_env_rebinding(stmt.value):
+                module_aliases.add(stmt.target.id)
+    if module_aliases:
+        func_env_aliases[tree] = module_aliases
+
     scope_local_keys: Dict[ast.AST, Dict[str, List[str]]] = {tree: {}}
     for fn in ast.walk(tree):
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -437,25 +462,14 @@ def scan_python_source(
                     ann_src = ast.unparse(arg_node.annotation) if hasattr(ast, "unparse") else ""
                     if any(tok in ann_src for tok in ("Mapping", "MutableMapping", "_Environ", "dict[str, str]", "Dict[str, str]")):
                         aliases.add(arg_node.arg)
-            # Local rebinding like `source = env or os.environ` or `env = os.environ if env is None else env` (ENV-090, ENV-107)
-            def _is_env_rebinding(expr: ast.AST) -> bool:
-                if _is_os_environ_expr(expr):
-                    return True
-                if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
-                    return any(_is_env_rebinding(v) for v in expr.values)
-                if isinstance(expr, ast.IfExp):
-                    return _is_env_rebinding(expr.body) or _is_env_rebinding(expr.orelse)
-                if isinstance(expr, ast.Call):
-                    if isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and _is_os_environ_expr(expr.func.value):
-                        return True
-                    if isinstance(expr.func, ast.Name) and expr.func.id == "dict" and len(expr.args) == 1 and _is_os_environ_expr(expr.args[0]):
-                        return True
-                return False
-
+            # Local rebinding like `source = env or os.environ` or `env: Mapping[str, str] = os.environ` (ENV-090, ENV-107, ENV-151)
             for inner in ast.walk(fn):
                 if isinstance(inner, ast.Assign) and len(inner.targets) == 1 and isinstance(inner.targets[0], ast.Name):
                     if _is_env_rebinding(inner.value):
                         aliases.add(inner.targets[0].id)
+                elif isinstance(inner, ast.AnnAssign) and isinstance(inner.target, ast.Name) and inner.value is not None:
+                    if _is_env_rebinding(inner.value):
+                        aliases.add(inner.target.id)
             if aliases:
                 func_env_aliases[fn] = aliases
             local_map: Dict[str, List[str]] = {}
@@ -546,6 +560,26 @@ def scan_python_source(
                     default_val = None
                     if isinstance(stmt.value, ast.Constant) and stmt.value.value is not None:
                         default_val = str(stmt.value.value)
+                    elif isinstance(stmt.value, ast.Call):
+                        call_func = stmt.value.func
+                        is_field_call = (
+                            (isinstance(call_func, ast.Name) and call_func.id == "Field")
+                            or (isinstance(call_func, ast.Attribute) and call_func.attr == "Field")
+                        )
+                        if is_field_call:
+                            for kw in stmt.value.keywords:
+                                if kw.arg in ("validation_alias", "alias"):
+                                    alias_str = _extract_str_constant(kw.value)
+                                    if alias_str:
+                                        env_name = alias_str.upper()
+                                        break
+                            if stmt.value.args and isinstance(stmt.value.args[0], ast.Constant) and stmt.value.args[0].value is Ellipsis:
+                                has_default = any(kw.arg in ("default", "default_factory") for kw in stmt.value.keywords)
+                            elif not stmt.value.args:
+                                has_default = any(kw.arg in ("default", "default_factory") for kw in stmt.value.keywords)
+                            for kw in stmt.value.keywords:
+                                if kw.arg == "default" and isinstance(kw.value, ast.Constant) and kw.value.value is not None:
+                                    default_val = str(kw.value.value)
                     refs.append(
                         EnvReference(
                             name=env_name,
@@ -654,6 +688,9 @@ def scan_python_source(
 
         # 3. os.environ["KEY"] or environ["KEY"] or env_alias["KEY"]
         elif isinstance(node, ast.Subscript):
+            # Writes (`os.environ["KEY"] = val`) and deletes (`del os.environ["KEY"]`) are not reads (ENV-152)
+            if not isinstance(node.ctx, ast.Load):
+                continue
             val = node.value
             env_aliases = _enclosing_aliases(node)
             is_environ_sub = _is_os_environ_expr(val) or (
@@ -1153,13 +1190,22 @@ def _go_has_empty_fallback(lines: List[str], idx: int) -> bool:
 
 
 def _extract_go_env_helpers(text: str) -> Tuple[str, Dict[str, Tuple[int, bool]]]:
-    """Extract Go functions/methods delegating a string param to os.Getenv/os.LookupEnv (ENV-098, ENV-125, ENV-145)."""
+    """Extract Go functions/methods delegating a string param to os.Getenv/os.LookupEnv (ENV-098, ENV-125, ENV-145, ENV-150)."""
     pkg_m = _GO_PKG_RE.search(text)
     pkg = pkg_m.group(1) if pkg_m else ""
     helpers: Dict[str, Tuple[int, bool]] = {}
-    for fm in re.finditer(r"\bfunc\s+(?:\([^)]*\)\s*)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)[^{]*\{", text):
-        fn_name = fm.group(1)
-        raw_params = fm.group(2).strip()
+    env_func_types = set(
+        re.findall(r"\btype\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+func\s*\(\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\s+)?string\s*\)\s*string\b", text)
+    )
+    parsed_fns: List[Tuple[str, str | None, str | None, List[str], str]] = []
+    for fm in re.finditer(
+        r"\bfunc\s+(?:\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+\*?([a-zA-Z_][a-zA-Z0-9_]*)\s*\)\s*)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)[^{]*\{",
+        text,
+    ):
+        recv_var = fm.group(1)
+        recv_type = fm.group(2)
+        fn_name = fm.group(3)
+        raw_params = fm.group(4).strip()
         if not raw_params:
             continue
         param_names: List[str] = []
@@ -1179,11 +1225,45 @@ def _extract_go_env_helpers(text: str) -> Tuple[str, Dict[str, Tuple[int, bool]]
                 depth -= 1
             pos += 1
         body = text[fm.end():pos]
+        parsed_fns.append((fn_name, recv_var, recv_type, param_names, body))
+
+    # Pass 1: direct os.Getenv / os.LookupEnv or func-type receiver calls (`e(key)`)
+    for fn_name, recv_var, recv_type, param_names, body in parsed_fns:
         for p_idx, pname in enumerate(param_names):
-            if re.search(rf"\bos\.(?:Getenv|LookupEnv)\(\s*{re.escape(pname)}\s*\)", body):
+            direct_os = re.search(rf"\bos\.(?:Getenv|LookupEnv)\(\s*{re.escape(pname)}\s*\)", body)
+            direct_recv_fn = (
+                recv_var is not None
+                and recv_type in env_func_types
+                and re.search(rf"\b{re.escape(recv_var)}\(\s*{re.escape(pname)}\s*\)", body)
+            )
+            if direct_os or direct_recv_fn:
                 body_has_def = len(param_names) >= 2 or '== ""' in body or "!ok" in body or '!= ""' in body
                 helpers[fn_name] = (p_idx, body_has_def)
                 break
+
+    # Pass 2-3: transitive same-file wrappers (e.g. `r.raw(key)` -> `r.text(key)` -> `r.getenvInt(key, def)`)
+    for _ in range(3):
+        added = False
+        for fn_name, recv_var, _recv_type, param_names, body in parsed_fns:
+            if fn_name in helpers:
+                continue
+            for p_idx, pname in enumerate(param_names):
+                for existing_fn in list(helpers.keys()):
+                    call_pat = (
+                        rf"(?:\b{re.escape(recv_var)}\.)?\b{re.escape(existing_fn)}\(\s*{re.escape(pname)}\s*(?:,|\))"
+                        if recv_var
+                        else rf"\b{re.escape(existing_fn)}\(\s*{re.escape(pname)}\s*(?:,|\))"
+                    )
+                    if re.search(call_pat, body):
+                        body_has_def = len(param_names) >= 2 or '== ""' in body or "!ok" in body or '!= ""' in body or helpers[existing_fn][1]
+                        helpers[fn_name] = (p_idx, body_has_def)
+                        added = True
+                        break
+                if fn_name in helpers:
+                    break
+        if not added:
+            break
+
     return pkg, helpers
 
 
@@ -1319,16 +1399,44 @@ def _scan_go(
                     seen.add((full_key, proc_line))
                     refs.append(EnvReference(name=full_key, file_path=file_path, line=proc_line, source_kind="go", has_default=fdef))
 
-    # 5. Same-file and same-package Go env wrapper helpers (ENV-098, ENV-125, ENV-145)
+    # 5. Same-file and same-package Go env wrapper helpers & local closures (ENV-098, ENV-125, ENV-145, ENV-150)
     _, go_helpers = _extract_go_env_helpers(text)
     if repo_go_helpers and pkg:
         for (hpkg, hname), hspec in repo_go_helpers.items():
             if hpkg == pkg and hname not in go_helpers:
                 go_helpers[hname] = hspec
+    # Local closure aliases like `get := os.Getenv` or `get := func(key string) string { ... os.Getenv(key) ... }`
+    for cm in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:=\s*os\.(?:Getenv|LookupEnv)\b", text):
+        go_helpers.setdefault(cm.group(1), (0, False))
+    for cm in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:=\s*func\s*\(([^)]*)\)[^{]*\{", text):
+        cname = cm.group(1)
+        if cname in go_helpers:
+            continue
+        pnames = [
+            pm.group(1)
+            for pitem in _split_top_level_commas(cm.group(2).strip())
+            if (pm := re.match(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)\b", pitem))
+        ]
+        if not pnames:
+            continue
+        depth = 1
+        pos = cm.end()
+        while pos < len(text) and depth > 0 and pos - cm.end() < 2000:
+            if text[pos] == "{":
+                depth += 1
+            elif text[pos] == "}":
+                depth -= 1
+            pos += 1
+        cbody = text[cm.end():pos]
+        for p_idx, pname in enumerate(pnames):
+            if re.search(rf"\bos\.(?:Getenv|LookupEnv)\(\s*{re.escape(pname)}\s*\)", cbody):
+                c_has_def = len(pnames) >= 2 or '== ""' in cbody or "!ok" in cbody or '!= ""' in cbody
+                go_helpers[cname] = (p_idx, c_has_def)
+                break
 
     if go_helpers:
         h_alt = "|".join(re.escape(h) for h in sorted(go_helpers, key=len, reverse=True))
-        go_call_re = re.compile(rf"(?<![.\w])({h_alt})\s*\(([^)\n]+)\)")
+        go_call_re = re.compile(rf"(?:(?<![\w.])|(?:[a-zA-Z_][a-zA-Z0-9_]*\.))({h_alt})\s*\(([^)\n]+)\)")
         for idx, line in enumerate(lines):
             line_no = idx + 1
             ls = line.lstrip()
