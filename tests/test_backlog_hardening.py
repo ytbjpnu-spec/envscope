@@ -1785,6 +1785,132 @@ class TestBacklogHardening(unittest.TestCase):
             report = run_audit(root)
             self.assertEqual(report.findings, [])
 
+    def test_shell_read_builtin_and_apache_log_dir(self) -> None:
+        """ENV-153: Suppress shell `read` builtin target variables and Apache `APACHE_LOG_DIR` built-in."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text("REAL_API_URL=http://localhost:8080\n", encoding="utf-8")
+            (root / "entrypoint.sh").write_text(
+                "#!/bin/sh\n"
+                "read -r workers_enabled POLL_INTERVAL DOWNLOADS_POLL_INTERVAL <<EOF\n"
+                "true 30 60\n"
+                "EOF\n"
+                'echo "${POLL_INTERVAL}" "${DOWNLOADS_POLL_INTERVAL}" "${REAL_API_URL}"\n'
+                'while IFS=":" read -r LOOP_HOST LOOP_PORT; do\n'
+                '  echo "${LOOP_HOST}:${LOOP_PORT}"\n'
+                "done\n",
+                encoding="utf-8",
+            )
+            (root / "000-default.conf").write_text(
+                "ErrorLog ${APACHE_LOG_DIR}/error.log\n"
+                "CustomLog ${APACHE_LOG_DIR}/access.log combined\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            names = {r.name for r in refs}
+            self.assertIn("REAL_API_URL", names)
+            self.assertNotIn("POLL_INTERVAL", names)
+            self.assertNotIn("DOWNLOADS_POLL_INTERVAL", names)
+            self.assertNotIn("LOOP_HOST", names)
+            self.assertNotIn("LOOP_PORT", names)
+            self.assertNotIn("APACHE_LOG_DIR", names)
+
+    def test_buildkit_args_posix_builtins_and_testing_harness_exclusion(self) -> None:
+        """ENV-010: Filter Docker BuildKit automatic ARGs, POSIX shell built-ins, and testing/ harness scripts."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text("APP_PORT=8080\n", encoding="utf-8")
+            (root / "Dockerfile").write_text(
+                "FROM --platform=$BUILDPLATFORM golang:1.24\n"
+                "RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /app\n"
+                'CMD exec /app --port "${APP_PORT}"\n',
+                encoding="utf-8",
+            )
+            (root / "appctl.sh").write_text(
+                "#!/bin/bash\n"
+                'if [ "${EUID}" -ne 0 ]; then echo "${OPTARG}"; fi\n'
+                'echo "${APP_PORT}"\n',
+                encoding="utf-8",
+            )
+            harness_dir = root / "samples" / "testing" / "harness"
+            harness_dir.mkdir(parents=True)
+            (harness_dir / "n8n_run.sh").write_text('echo "${HARNESS_ONLY_VAR}"\n', encoding="utf-8")
+            (root / "smoke_test.sh").write_text('echo "${SMOKE_ONLY_VAR}"\n', encoding="utf-8")
+            (root / "ci-test.sh").write_text('echo "${CI_TEST_ONLY_VAR}"\n', encoding="utf-8")
+            refs, _, _ = scan_repository(root, exclude_tests=True)
+            names = {r.name for r in refs}
+            self.assertEqual(names, {"APP_PORT"})
+
+    def test_php_static_env_helper_classes(self) -> None:
+        """ENV-130: Detect PHP/Laravel static env helper class calls such as ConfigEnvironment::*(KEY)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "ADMIN_EMAILS=admin@example.com\n"
+                "FAVICON_API=https://icons.example.com\n"
+                "GOOGLE_OAUTH_SCOPES=email,profile\n"
+                "REQUIRED_SIGNING_SECRET=placeholder\n",
+                encoding="utf-8",
+            )
+            (root / "app.php").write_text(
+                "<?php\n"
+                "return [\n"
+                "    'admins' => ConfigEnvironment::commaSeparated('ADMIN_EMAILS', []),\n"
+                "    'favicon' => ConfigEnvironment::baseUrl('FAVICON_API'),\n"
+                "    'scopes' => ConfigEnvironment::oauthScopes('GOOGLE_OAUTH_SCOPES'),\n"
+                "    'secret' => AppEnv::requireString('REQUIRED_SIGNING_SECRET'),\n"
+                "];\n",
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("ADMIN_EMAILS", by_name)
+            self.assertTrue(by_name["ADMIN_EMAILS"].has_default)
+            self.assertIn("FAVICON_API", by_name)
+            self.assertTrue(by_name["FAVICON_API"].has_default)
+            self.assertIn("GOOGLE_OAUTH_SCOPES", by_name)
+            self.assertTrue(by_name["GOOGLE_OAUTH_SCOPES"].has_default)
+            self.assertIn("REQUIRED_SIGNING_SECRET", by_name)
+            self.assertFalse(by_name["REQUIRED_SIGNING_SECRET"].has_default)
+
+    def test_elixir_credential_helpers_and_chained_anon_wrappers(self) -> None:
+        """ENV-128: Detect Elixir custom credential helpers and piped/chained anonymous env wrappers."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env.example").write_text(
+                "DASHBOARD_USERNAME=admin\n"
+                "DASHBOARD_PASSWORD=placeholder\n"
+                "CLIENT_CONFIG_RELAYS=wss://relay.example.com\n"
+                "BACKUP_MAX_BYTES=1048576\n",
+                encoding="utf-8",
+            )
+            (root / "runtime.exs").write_text(
+                "import Config\n"
+                "normalize_env = fn key ->\n"
+                "  key |> System.get_env() |> to_string() |> String.trim()\n"
+                "end\n"
+                "positive_env = fn key, default ->\n"
+                "  case normalize_env.(key) do\n"
+                '    "" -> default\n'
+                "    val -> String.to_integer(val)\n"
+                "  end\n"
+                "end\n"
+                'user = MetadataRelay.Config.fetch_credential!("DASHBOARD_USERNAME", :prod, "dev")\n'
+                'pass = MetadataRelay.Config.fetch_credential!("DASHBOARD_PASSWORD", :prod, "dev")\n'
+                'relays = normalize_env.("CLIENT_CONFIG_RELAYS")\n'
+                'max_bytes = positive_env.("BACKUP_MAX_BYTES", 1_048_576)\n',
+                encoding="utf-8",
+            )
+            refs, _, _ = scan_repository(root)
+            by_name = {r.name: r for r in refs}
+            self.assertIn("DASHBOARD_USERNAME", by_name)
+            self.assertFalse(by_name["DASHBOARD_USERNAME"].has_default)
+            self.assertIn("DASHBOARD_PASSWORD", by_name)
+            self.assertFalse(by_name["DASHBOARD_PASSWORD"].has_default)
+            self.assertIn("CLIENT_CONFIG_RELAYS", by_name)
+            self.assertIn("BACKUP_MAX_BYTES", by_name)
+            self.assertTrue(by_name["BACKUP_MAX_BYTES"].has_default)
+
 
 if __name__ == "__main__":
     unittest.main()

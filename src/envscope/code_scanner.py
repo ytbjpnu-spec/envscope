@@ -106,9 +106,18 @@ IGNORED_BUILTIN_VARS: Set[str] = {
     "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT",
     # Gunicorn/Uvicorn/Heroku runtime built-ins (ENV-147)
     "WEB_CONCURRENCY", "GUNICORN_CMD_ARGS", "UVICORN_WORKERS",
+    # Docker BuildKit automatic ARGs (ENV-010)
+    "TARGETPLATFORM", "TARGETOS", "TARGETARCH", "TARGETVARIANT",
+    "BUILDPLATFORM", "BUILDOS", "BUILDARCH", "BUILDVARIANT",
+    # POSIX/Bash shell built-ins (ENV-010)
+    "EUID", "UID", "PPID", "OPTARG", "OPTIND", "SHLVL", "OLDPWD",
+    "RANDOM", "SECONDS", "LINENO", "REPLY", "BASH_SOURCE", "FUNCNAME",
+    "PIPESTATUS", "BASH_VERSION", "ZSH_VERSION",
+    # Apache HTTP Server runtime built-ins (ENV-153)
+    "APACHE_LOG_DIR",
 }
 
-TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e", "testchild", "testutil", "testutils", "testhelpers", "proxytest"}
+TEST_DIR_NAMES: Set[str] = {"tests", "test", "__tests__", "spec", "specs", "playwright", "e2e", "testing", "testchild", "testutil", "testutils", "testhelpers", "proxytest"}
 
 
 def is_test_path(rel_path: Path) -> bool:
@@ -120,7 +129,7 @@ def is_test_path(rel_path: Path) -> bool:
     if ((name.startswith("playwright") and ".config." in name)
             or ("compose" in name and re.search(r"[._-]test[s]?\.ya?ml$", name))
             or (name.startswith("test-") and rel_path.parent.name.lower() == "scripts")
-            or name.endswith(("_test.sh", "_test.bash", "_test.zsh", "_spec.rb"))):
+            or name.endswith(("_test.sh", "_test.bash", "_test.zsh", "-test.sh", "-test.bash", "-test.zsh", "_spec.rb"))):
         return True
     if name.startswith("test_") and name.endswith(".py"):
         return True
@@ -1714,6 +1723,9 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
         if opens_block and not closes_inline:
             control_depth += 1
             block_locals_stack.append(set())
+            # Track `while [IFS=...] read [flags] VAR1 VAR2 ...; do` loop-scoped locals (ENV-153)
+            for rv in _extract_shell_read_vars(line):
+                block_locals_stack[-1].add(rv)
             continue
         if re.match(r"^\s*(?:function\b|\w+\s*\(\s*\))", line) and "{" in line and "}" not in line:
             control_depth += 1
@@ -1723,6 +1735,13 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
             control_depth = max(0, control_depth - 1)
             if block_locals_stack:
                 block_locals_stack.pop()
+            continue
+
+        # Record `read [flags] VAR1 VAR2 ...` local variable assignments (ENV-153)
+        read_vars = _extract_shell_read_vars(line)
+        if read_vars:
+            target_scope = locals_seen if control_depth == 0 else (block_locals_stack[-1] if block_locals_stack else locals_seen)
+            target_scope.update(read_vars)
             continue
 
         # Record top-level or block-scoped local assignments (ENV-108, ENV-132)
@@ -1740,6 +1759,56 @@ def _scan_shell(text: str, file_path: str) -> List[EnvReference]:
                 elif block_locals_stack:
                     block_locals_stack[-1].add(lhs)
     return refs
+
+
+_SHELL_READ_CMD_RE = re.compile(
+    r"""(?:^|[;&|]\s*|\b(?:while|if|elif|until|then|do)\s+)(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\s"'`]*|'[^']*'|"[^"]*")\s+)*read\b(?P<rest>.*)"""
+)
+_SHELL_READ_OPT_WITH_ARG = {"-p", "-d", "-n", "-N", "-t", "-u", "-i"}
+
+
+def _extract_shell_read_vars(line: str) -> List[str]:
+    """Extract uppercase variable names assigned by a POSIX/Bash `read` builtin (ENV-153)."""
+    m = _SHELL_READ_CMD_RE.search(line)
+    if not m:
+        return []
+    rest = m.group("rest")
+    # Truncate at redirections, pipes, command separators, or inline comments
+    rest = re.split(r"(?:<<-?|<<<|[<>|;&]|#)", rest, maxsplit=1)[0].strip()
+    if not rest:
+        return []
+    try:
+        import shlex
+        tokens = shlex.split(rest)
+    except ValueError:
+        tokens = rest.split()
+    out: List[str] = []
+    skip_next = False
+    end_of_opts = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if not end_of_opts:
+            if tok == "--":
+                end_of_opts = True
+                continue
+            if tok == "-a":
+                # Next token is the array target variable name
+                end_of_opts = True
+                continue
+            if tok in _SHELL_READ_OPT_WITH_ARG:
+                skip_next = True
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                # Combined short flags e.g. `-rs`, `-rp`
+                if tok[-1] in ("p", "d", "n", "N", "t", "u", "i"):
+                    skip_next = True
+                continue
+            end_of_opts = True
+        if re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", tok):
+            out.append(tok)
+    return out
 
 
 def _scan_docker(text: str, file_path: str) -> List[EnvReference]:

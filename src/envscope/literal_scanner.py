@@ -507,9 +507,11 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
             return jvm_consts[values[i]]
         return None
 
-    # Elixir local anonymous wrappers: `required_env = fn key, ... -> System.get_env(key) ... end` (ENV-040)
-    elixir_anon_wrappers: dict[str, tuple[int, bool]] = {}
+    # Elixir local anonymous wrappers: `required_env = fn key, ... -> System.get_env(key) ... end` (ENV-040, ENV-128)
+    # Maps wrapper name -> (param_index, body_has_default, is_strict_or_raising)
+    elixir_anon_wrappers: dict[str, tuple[int, bool, bool]] = {}
     if lang == "elixir":
+        anon_defs: List[Tuple[str, List[str], int, int]] = []
         idx = 0
         while idx < n - 4:
             if (
@@ -544,23 +546,86 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                             depth -= 1
                         end_idx += 1
                     body_end = end_idx - 1 if depth == 0 else min(n, arrow_idx + 40)
-                    for b_i in range(arrow_idx + 1, body_end - 4):
-                        if (
-                            values[b_i] == "System"
-                            and values[b_i + 1] == "."
-                            and values[b_i + 2] in ("get_env", "fetch_env!")
-                            and values[b_i + 3] == "("
-                            and values[b_i + 4] in params
-                        ):
-                            p_idx = params.index(values[b_i + 4])
-                            body_slice = values[arrow_idx + 1:body_end]
-                            raises_in_body = any(tok in ("raise", "throw", "exit") for tok in body_slice)
-                            is_fetch_bang = values[b_i + 2] == "fetch_env!"
-                            has_get_default = b_i + 5 < body_end and values[b_i + 5] == ","
-                            body_has_def = (not is_fetch_bang) and (not raises_in_body) and (has_get_default or "||" in body_slice)
-                            elixir_anon_wrappers[fn_name] = (p_idx, body_has_def)
-                            break
+                    anon_defs.append((fn_name, params, arrow_idx + 1, body_end))
             idx += 1
+
+        # Fixed-point pass (up to 3 iterations) so chained helpers like
+        # `positive_env = fn key, default -> case normalize_env.(key) do ... end` are detected (ENV-128)
+        for _ in range(3):
+            changed = False
+            for fn_name, params, body_start, body_end in anon_defs:
+                if fn_name in elixir_anon_wrappers:
+                    continue
+                body_slice = values[body_start:body_end]
+                raises_in_body = any(tok in ("raise", "throw", "exit") for tok in body_slice)
+                found: Tuple[int, bool, bool] | None = None
+                for b_i in range(body_start, body_end):
+                    # Direct call: `System.get_env(param)` / `System.fetch_env!(param)`
+                    if (
+                        b_i + 4 < body_end
+                        and values[b_i] == "System"
+                        and values[b_i + 1] == "."
+                        and values[b_i + 2] in ("get_env", "fetch_env!")
+                        and values[b_i + 3] == "("
+                        and values[b_i + 4] in params
+                    ):
+                        p_idx = params.index(values[b_i + 4])
+                        is_fetch_bang = values[b_i + 2] == "fetch_env!"
+                        has_get_default = b_i + 5 < body_end and values[b_i + 5] == ","
+                        is_strict = is_fetch_bang or raises_in_body
+                        body_has_def = (not is_strict) and (has_get_default or "||" in body_slice or len(params) >= 2)
+                        found = (p_idx, body_has_def, is_strict)
+                        break
+                    # Piped call: `param |> System.get_env()` / `param |> System.fetch_env!()`
+                    if (
+                        b_i + 5 < body_end
+                        and values[b_i] in params
+                        and values[b_i + 1] == "|"
+                        and values[b_i + 2] == ">"
+                        and values[b_i + 3] == "System"
+                        and values[b_i + 4] == "."
+                        and values[b_i + 5] in ("get_env", "fetch_env!")
+                    ):
+                        p_idx = params.index(values[b_i])
+                        is_fetch_bang = values[b_i + 5] == "fetch_env!"
+                        is_strict = is_fetch_bang or raises_in_body
+                        body_has_def = (not is_strict) and ("||" in body_slice or len(params) >= 2)
+                        found = (p_idx, body_has_def, is_strict)
+                        break
+                    # Chained call to an already-known anonymous wrapper: `other.(param)`
+                    if (
+                        b_i + 3 < body_end
+                        and values[b_i] in elixir_anon_wrappers
+                        and values[b_i + 1] == "."
+                        and values[b_i + 2] == "("
+                        and values[b_i + 3] in params
+                    ):
+                        _, other_has_def, other_strict = elixir_anon_wrappers[values[b_i]]
+                        p_idx = params.index(values[b_i + 3])
+                        is_strict = other_strict or raises_in_body
+                        body_has_def = (not is_strict) and (other_has_def or "||" in body_slice or len(params) >= 2)
+                        found = (p_idx, body_has_def, is_strict)
+                        break
+                    # Chained pipe: `param |> other.()`
+                    if (
+                        b_i + 4 < body_end
+                        and values[b_i] in params
+                        and values[b_i + 1] == "|"
+                        and values[b_i + 2] == ">"
+                        and values[b_i + 3] in elixir_anon_wrappers
+                        and values[b_i + 4] == "."
+                    ):
+                        _, other_has_def, other_strict = elixir_anon_wrappers[values[b_i + 3]]
+                        p_idx = params.index(values[b_i])
+                        is_strict = other_strict or raises_in_body
+                        body_has_def = (not is_strict) and (other_has_def or "||" in body_slice or len(params) >= 2)
+                        found = (p_idx, body_has_def, is_strict)
+                        break
+                if found is not None:
+                    elixir_anon_wrappers[fn_name] = found
+                    changed = True
+            if not changed:
+                break
 
     def find_closing_paren(open_idx: int) -> int:
         depth = 0
@@ -701,9 +766,27 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                 close_idx = i+3 if at(i+3) == ")" else find_closing_paren(i+1)
                 has_fallback_op = close_idx != -1 and at(close_idx + 1) in ("??", "?:")
                 has_default = token in ("env", "getenv") or has_fallback_op
+        elif (
+            lang == "php"
+            and tokens[i].lastgroup == "word"
+            and at(i+1) == "::"
+            and i + 2 < n
+            and tokens[i+2].lastgroup == "word"
+            and at(i+3) == "("
+            and is_literal(i+4)
+            and re.search(r"(?:^|Config|App|Runtime)Env(?:ironment)?(?:Helper|Config|Reader|Loader)?$", token, re.I)
+            and re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", values[i+4][1:-1])
+        ):
+            # PHP/Laravel static env helper class calls e.g. ConfigEnvironment::baseUrl('APP_URL') (ENV-130)
+            k = i+4
+            method_name = values[i+2]
+            close_idx = find_closing_paren(i+3)
+            has_fallback_op = close_idx != -1 and at(close_idx + 1) in ("??", "?:")
+            is_strict_method = bool(re.search(r"(?:require|must|assert|orFail)", method_name, re.I))
+            has_default = at(i+5) == "," or has_fallback_op or not is_strict_method
         elif lang == "elixir" and elixir_anon_wrappers and token in elixir_anon_wrappers and at(i+1) == "." and at(i+2) == "(":
-            # Direct anonymous wrapper call: `required_env.("KEY", "msg")` (ENV-040)
-            p_idx, w_has_def = elixir_anon_wrappers[token]
+            # Direct anonymous wrapper call: `required_env.("KEY", "msg")` / `normalize_env.("KEY")` (ENV-040, ENV-128)
+            p_idx, w_has_def, w_is_strict = elixir_anon_wrappers[token]
             close_idx = find_closing_paren(i + 2)
             if close_idx != -1:
                 # Split top-level args inside `(...)`
@@ -718,15 +801,16 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                     elif depth == 0 and v == ",":
                         arg_starts.append(j + 1)
                 if p_idx < len(arg_starts) and is_literal(arg_starts[p_idx]):
+                    eff_default = w_has_def or (not w_is_strict and len(arg_starts) > p_idx + 1)
                     refs.append(EnvReference(
                         values[arg_starts[p_idx]][1:-1], path,
                         bisect_right(line_starts, tokens[i].start()-1) + line_offset,
-                        "elixir", has_default=w_has_def,
+                        "elixir", has_default=eff_default,
                     ))
                     continue
         elif lang == "elixir" and elixir_anon_wrappers and is_literal(i) and at(i+1) == "|" and at(i+2) == ">" and at(i+3) in elixir_anon_wrappers and at(i+4) == "." and at(i+5) == "(":
-            # Pipe into anonymous wrapper: `"KEY" |> required_env.("msg")` (ENV-040)
-            p_idx, w_has_def = elixir_anon_wrappers[values[i + 3]]
+            # Pipe into anonymous wrapper: `"KEY" |> required_env.("msg")` (ENV-040, ENV-128)
+            p_idx, w_has_def, _ = elixir_anon_wrappers[values[i + 3]]
             if p_idx == 0:
                 refs.append(EnvReference(
                     values[i][1:-1], path,
@@ -734,6 +818,22 @@ def _scan_tokens(text: str, path: str, lang: str, line_offset: int = 0) -> List[
                     "elixir", has_default=w_has_def,
                 ))
                 continue
+        elif (
+            lang == "elixir"
+            and tokens[i].lastgroup == "word"
+            and re.fullmatch(r"(?:fetch|get|require|read)_(?:env|credential|secret)(?:_var)?!?", token)
+            and (i == 0 or values[i-1] not in ("def", "defp"))
+            and not (i >= 2 and values[i-1] == "." and values[i-2] == "System")
+            and at(i+1) == "("
+            and is_literal(i+2)
+            and re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", values[i+2][1:-1])
+        ):
+            # Elixir custom module env/credential helpers e.g. MetadataRelay.Config.fetch_credential!("DASHBOARD_USERNAME", ...) (ENV-128)
+            k = i+2
+            close_idx = find_closing_paren(i+1)
+            has_second_arg = at(i+3) == ","
+            has_fallback_op = close_idx != -1 and at(close_idx + 1) == "||" and at(close_idx + 2) not in ("raise", "throw", "exit")
+            has_default = (not token.endswith("!")) and (has_second_arg or has_fallback_op)
         elif lang == "elixir" and token == "Map" and at(i+1) == "." and at(i+2) in ("get", "fetch", "fetch!") and at(i+3) == "(":
             # Elixir System.get_env/0 map lookup: Map.get(env, "KEY", default) / Map.fetch!(env, "KEY") (ENV-082)
             if at(i+4) == "env" and at(i+5) == "," and is_literal(i+6) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", values[i+6][1:-1]):
